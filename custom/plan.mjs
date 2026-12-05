@@ -63,7 +63,10 @@ if (mode === 'plan') {
   const upstream = process.env.UPSTREAM
   const repo = process.env.GITHUB_REPOSITORY
   assert.ok(upstream && repo, 'UPSTREAM, GITHUB_REPOSITORY 필요')
-  const upstreamTag = (await github(`/repos/${upstream}/releases/latest`)).tag_name
+  // custom/upstream-tag 에 태그(예: v1.0.33)를 적어 두면 원본 최신 릴리스 대신 그 판에 얹는다.
+  // 원본 변경은 개발 브랜치에서 골라 넣고(cherry-pick) 패치에 함께 담는다.
+  const pinned = (await readFile(join(here, 'upstream-tag'), 'utf8').catch(() => '')).trim()
+  const upstreamTag = pinned || (await github(`/repos/${upstream}/releases/latest`)).tag_name
   const releases = await github(`/repos/${repo}/releases?per_page=100`)
   const hash = await customHash()
   // custom/min-version 에 적힌 버전(예: 1.0.33002)이 같은 원본 버전이면 그 번호부터 시작한다

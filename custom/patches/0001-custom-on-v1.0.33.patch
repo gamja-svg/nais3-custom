@@ -267,6 +267,929 @@ index cab56ddf3c0350deb82771b77f7f68f0fb7a6281..b8962eb7ad2d69f8d84b160bf67c6e7e
  // On Linux the app hides sharp's native binary and runs @img/sharp-wasm32 instead
  // (src/main/sharp-loader.ts). Repeat that hook here without the native fallback, so a
  // missing or broken WebAssembly build fails the release instead of passing silently.
+diff --git a/src/main/custom/censor-auto-core.ts b/src/main/custom/censor-auto-core.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..031bfda1ddf46506be10e3842baef1541af3d86f
+--- /dev/null
++++ b/src/main/custom/censor-auto-core.ts
+@@ -0,0 +1,453 @@
++/**
++ * [custom] 딸깍 검열 — 학습한 감지 모델(YOLO 분할, ONNX)의 입력을 만들고 출력을 칠할 자리로 푼다.
++ *
++ * 계산 순서는 ultralytics의 predict(retina_masks)와 같게 맞췄다 (검열학습 방의 ref_decode.py로 확인한 순서):
++ * 레터박스(1280, 빈 곳 114, 이중선형) → 앵커마다 가장 높은 클래스 → 클래스별 NMS(IoU 0.7) → 상자를 그림 좌표로 →
++ * 마스크(계수 · 프로토, 여백 잘라 이중선형 확대, 상자 안만, logit > 0).
++ * 그 뒤 칠할 부위만 남기고, 이미 흰 막대 가장자리를 잡은 감지는 버리고, 원판 모양으로 조금 넓힌다.
++ * 모델·파일은 다루지 않는다 (시험하기 쉽게).
++ */
++
++export const AUTO_SIZE = 1280
++export const AUTO_CLASSES = [
++  'nipples',
++  'pussy',
++  'anus',
++  'penis',
++  'cross-section',
++  'x-ray',
++  'testicles'
++] as const
++/** 칠할 부위 — 성기·항문·음경·고환 (유두는 가리지 않는다) */
++export const AUTO_TARGETS: ReadonlySet<number> = new Set([1, 2, 3, 6])
++export const AUTO_MASK_COEFS = 32
++/** 출력 한 줄 = 상자 4 + 클래스 7 + 마스크 계수 32 */
++export const AUTO_CHANNELS = 4 + AUTO_CLASSES.length + AUTO_MASK_COEFS
++export const AUTO_CONF = 0.15
++export const AUTO_IOU = 0.7
++export const AUTO_MAX_DET = 300
++const MAX_NMS = 30000
++/** 클래스별 NMS를 한꺼번에 하려고 상자를 클래스마다 이만큼 떨어뜨린다 (ultralytics max_wh) */
++const CLASS_OFFSET = 7680
++/** 태그가 없는 씬에서 '의심'으로 올리는 확신도 */
++export const AUTO_SUSPECT = 0.35
++const LETTERBOX_FILL = 114
++
++/** 파이썬 round — 딱 반이면 짝수 쪽으로 (ultralytics 레터박스 크기가 이 규칙을 따른다) */
++export function pyRound(x: number): number {
++  const floor = Math.floor(x)
++  const diff = x - floor
++  if (diff > 0.5) return floor + 1
++  if (diff < 0.5) return floor
++  return floor % 2 === 0 ? floor : floor + 1
++}
++
++export interface Letterbox {
++  /** 키운 비율 */
++  r: number
++  /** 키운 그림 크기 */
++  nw: number
++  nh: number
++  /** 키운 그림을 놓는 자리 */
++  left: number
++  top: number
++}
++
++export function letterboxOf(width: number, height: number, size = AUTO_SIZE): Letterbox {
++  const r = Math.min(size / height, size / width)
++  const nw = pyRound(width * r)
++  const nh = pyRound(height * r)
++  return { r, nw, nh, left: pyRound((size - nw) / 2 - 0.1), top: pyRound((size - nh) / 2 - 0.1) }
++}
++
++interface Axis {
++  i0: Int32Array
++  i1: Int32Array
++  f: Float32Array
++}
++
++/** 이중선형 샘플 위치 (가운데 맞춤, 끝은 끝 픽셀로) — cv2 INTER_LINEAR·torch align_corners=False와 같다 */
++function sampleAxis(src: number, dst: number, scale = src / dst): Axis {
++  const i0 = new Int32Array(dst)
++  const i1 = new Int32Array(dst)
++  const f = new Float32Array(dst)
++  for (let d = 0; d < dst; d++) {
++    const s = (d + 0.5) * scale - 0.5
++    let a = Math.floor(s)
++    let t = s - a
++    if (a < 0) {
++      a = 0
++      t = 0
++    }
++    if (a >= src - 1) {
++      a = src - 1
++      t = 0
++    }
++    i0[d] = a
++    i1[d] = Math.min(a + 1, src - 1)
++    f[d] = t
++  }
++  return { i0, i1, f }
++}
++
++/**
++ * RGB(3채널) 그림을 레터박스로 키워 모델 입력(1×3×size×size, 0~1)으로 만든다.
++ * 키운 값은 cv2처럼 0~255 정수로 반올림한 뒤 255로 나눈다.
++ */
++export function letterboxInput(
++  rgb: Uint8Array,
++  width: number,
++  height: number,
++  box: Letterbox,
++  size = AUTO_SIZE
++): Float32Array {
++  const plane = size * size
++  const out = new Float32Array(3 * plane).fill(LETTERBOX_FILL / 255)
++  const xs = sampleAxis(width, box.nw)
++  const ys = sampleAxis(height, box.nh)
++  const stride = width * 3
++  for (let y = 0; y < box.nh; y++) {
++    const row0 = ys.i0[y] * stride
++    const row1 = ys.i1[y] * stride
++    const fy = ys.f[y]
++    const o = (box.top + y) * size + box.left
++    for (let x = 0; x < box.nw; x++) {
++      const a = xs.i0[x] * 3
++      const b = xs.i1[x] * 3
++      const fx = xs.f[x]
++      for (let c = 0; c < 3; c++) {
++        const p00 = rgb[row0 + a + c]
++        const p01 = rgb[row0 + b + c]
++        const p10 = rgb[row1 + a + c]
++        const p11 = rgb[row1 + b + c]
++        const top = p00 + (p01 - p00) * fx
++        const bottom = p10 + (p11 - p10) * fx
++        out[c * plane + o + x] = Math.round(top + (bottom - top) * fy) / 255
++      }
++    }
++  }
++  return out
++}
++
++export interface Detection {
++  /** AUTO_CLASSES 번호 */
++  cls: number
++  conf: number
++  /** 그림 좌표 x1, y1, x2, y2 (그림 안으로 자름) */
++  box: [number, number, number, number]
++  /** 마스크 계수 32개 */
++  coef: Float32Array
++}
++
++type Box = [number, number, number, number]
++
++function iou(a: Box, b: Box): number {
++  const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0])
++  const h = Math.min(a[3], b[3]) - Math.max(a[1], b[1])
++  if (w <= 0 || h <= 0) return 0
++  const inter = w * h
++  return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
++}
++
++/**
++ * 출력 output0([1, 43, anchors])을 감지 목록으로 — 확신도 순, 클래스별 NMS 뒤.
++ * 칠할 부위가 아닌 클래스도 넣는다 (NMS는 모든 클래스로 하고, 고르는 건 쓰는 쪽에서).
++ */
++export function decodeDetections(
++  out0: Float32Array,
++  anchors: number,
++  box: Letterbox,
++  width: number,
++  height: number,
++  conf = AUTO_CONF
++): Detection[] {
++  const nc = AUTO_CLASSES.length
++  const candidates: { i: number; cls: number; conf: number }[] = []
++  for (let i = 0; i < anchors; i++) {
++    let best = 0
++    let score = out0[4 * anchors + i]
++    for (let c = 1; c < nc; c++) {
++      const s = out0[(4 + c) * anchors + i]
++      if (s > score) {
++        score = s
++        best = c
++      }
++    }
++    if (score > conf) candidates.push({ i, cls: best, conf: score })
++  }
++  candidates.sort((a, b) => b.conf - a.conf)
++  if (candidates.length > MAX_NMS) candidates.length = MAX_NMS
++  const boxes = candidates.map(({ i, cls }): Box => {
++    const cx = out0[i]
++    const cy = out0[anchors + i]
++    const w = out0[2 * anchors + i]
++    const h = out0[3 * anchors + i]
++    const offset = cls * CLASS_OFFSET
++    return [cx - w / 2 + offset, cy - h / 2 + offset, cx + w / 2 + offset, cy + h / 2 + offset]
++  })
++  const suppressed = new Uint8Array(candidates.length)
++  const out: Detection[] = []
++  for (let a = 0; a < candidates.length && out.length < AUTO_MAX_DET; a++) {
++    if (suppressed[a]) continue
++    for (let b = a + 1; b < candidates.length; b++)
++      if (!suppressed[b] && iou(boxes[a], boxes[b]) > AUTO_IOU) suppressed[b] = 1
++    const { i, cls, conf: score } = candidates[a]
++    const offset = cls * CLASS_OFFSET
++    const clip = (v: number, max: number): number => Math.min(max, Math.max(0, v))
++    const [x1, y1, x2, y2] = boxes[a]
++    const coef = new Float32Array(AUTO_MASK_COEFS)
++    for (let k = 0; k < AUTO_MASK_COEFS; k++) coef[k] = out0[(4 + nc + k) * anchors + i]
++    out.push({
++      cls,
++      conf: score,
++      box: [
++        clip((x1 - offset - box.left) / box.r, width),
++        clip((y1 - offset - box.top) / box.r, height),
++        clip((x2 - offset - box.left) / box.r, width),
++        clip((y2 - offset - box.top) / box.r, height)
++      ],
++      coef
++    })
++  }
++  return out
++}
++
++/** 그림 좌표의 네모 칸과 그 안의 칠할 자리 (1 = 칠함) */
++export interface MaskRegion {
++  x: number
++  y: number
++  width: number
++  height: number
++  data: Uint8Array
++}
++
++/**
++ * 감지 하나의 마스크 — 프로토(output1, [1, 32, ph, pw])에 계수를 곱하고, 레터박스 여백을 잘라 그림 크기로
++ * 이중선형 확대해서 상자 안의 logit > 0 자리. 상자 둘레만 계산한다. 칠할 자리가 없으면 null.
++ */
++export function detectionMask(
++  det: Detection,
++  proto: Float32Array,
++  protoH: number,
++  protoW: number,
++  width: number,
++  height: number
++): MaskRegion | null {
++  const gain = Math.min(protoH / height, protoW / width)
++  const padX = (protoW - width * gain) / 2
++  const padY = (protoH - height * gain) / 2
++  const top = Math.trunc(padY)
++  const left = Math.trunc(padX)
++  const cropH = Math.trunc(protoH - padY) - top
++  const cropW = Math.trunc(protoW - padX) - left
++  // 상자 안 = x1 <= x < x2 인 정수 픽셀
++  const x0 = Math.ceil(det.box[0])
++  const x1 = Math.ceil(det.box[2])
++  const y0 = Math.ceil(det.box[1])
++  const y1 = Math.ceil(det.box[3])
++  const w = x1 - x0
++  const h = y1 - y0
++  if (w <= 0 || h <= 0) return null
++  const xs = sampleAxis(cropW, width, cropW / width)
++  const ys = sampleAxis(cropH, height, cropH / height)
++  // 필요한 프로토 칸만 계산한다
++  const px0 = xs.i0[x0]
++  const px1 = xs.i1[x1 - 1]
++  const py0 = ys.i0[y0]
++  const py1 = ys.i1[y1 - 1]
++  const lw = px1 - px0 + 1
++  const lh = py1 - py0 + 1
++  const logits = new Float64Array(lw * lh)
++  const plane = protoH * protoW
++  for (let k = 0; k < AUTO_MASK_COEFS; k++) {
++    const c = det.coef[k]
++    if (c === 0) continue
++    const base = k * plane
++    for (let yy = 0; yy < lh; yy++) {
++      const row = base + (top + py0 + yy) * protoW + left + px0
++      const o = yy * lw
++      for (let xx = 0; xx < lw; xx++) logits[o + xx] += c * proto[row + xx]
++    }
++  }
++  const data = new Uint8Array(w * h)
++  let any = false
++  for (let y = 0; y < h; y++) {
++    const r0 = (ys.i0[y0 + y] - py0) * lw
++    const r1 = (ys.i1[y0 + y] - py0) * lw
++    const fy = ys.f[y0 + y]
++    for (let x = 0; x < w; x++) {
++      const a = xs.i0[x0 + x] - px0
++      const b = xs.i1[x0 + x] - px0
++      const fx = xs.f[x0 + x]
++      const upper = logits[r0 + a] + (logits[r0 + b] - logits[r0 + a]) * fx
++      const lower = logits[r1 + a] + (logits[r1 + b] - logits[r1 + a]) * fx
++      if (upper + (lower - upper) * fy > 0) {
++        data[y * w + x] = 1
++        any = true
++      }
++    }
++  }
++  return any ? { x: x0, y: y0, width: w, height: h, data } : null
++}
++
++/**
++ * 이미 흰 막대 가장자리를 잡은 감지인지 — 칠할 자리의 절반 이상이 흰색 근처
++ * (가장 어두운 채널 > 200, 채널 차이 < 25).
++ */
++export function mostlyWhite(region: MaskRegion, rgb: Uint8Array, width: number): boolean {
++  let total = 0
++  let white = 0
++  for (let y = 0; y < region.height; y++)
++    for (let x = 0; x < region.width; x++) {
++      if (!region.data[y * region.width + x]) continue
++      total++
++      const i = ((region.y + y) * width + region.x + x) * 3
++      const lo = Math.min(rgb[i], rgb[i + 1], rgb[i + 2])
++      const hi = Math.max(rgb[i], rgb[i + 1], rgb[i + 2])
++      if (lo > 200 && hi - lo < 25) white++
++    }
++  return total > 0 && white * 2 >= total
++}
++
++/** 칠할 자리를 원판 모양으로 pad만큼 넓힌다 (그림 밖으로는 안 나간다) */
++export function dilate(region: MaskRegion, pad: number, width: number, height: number): MaskRegion {
++  if (pad <= 0) return region
++  const x0 = Math.max(0, region.x - pad)
++  const y0 = Math.max(0, region.y - pad)
++  const x1 = Math.min(width, region.x + region.width + pad)
++  const y1 = Math.min(height, region.y + region.height + pad)
++  const w = x1 - x0
++  const h = y1 - y0
++  const data = new Uint8Array(w * h)
++  const disk: [number, number][] = []
++  for (let dy = -pad; dy <= pad; dy++)
++    for (let dx = -pad; dx <= pad; dx++) if (dx * dx + dy * dy <= pad * pad) disk.push([dx, dy])
++  const at = (x: number, y: number): number =>
++    x < 0 || y < 0 || x >= region.width || y >= region.height
++      ? 0
++      : region.data[y * region.width + x]
++  for (let y = 0; y < region.height; y++)
++    for (let x = 0; x < region.width; x++) {
++      if (!at(x, y)) continue
++      const gx = region.x + x
++      const gy = region.y + y
++      data[(gy - y0) * w + gx - x0] = 1
++      // 안쪽 픽셀은 넓혀도 같은 자리 — 가장자리에서만 원판을 찍는다
++      if (at(x - 1, y) && at(x + 1, y) && at(x, y - 1) && at(x, y + 1)) continue
++      for (const [dx, dy] of disk) {
++        const nx = gx + dx
++        const ny = gy + dy
++        if (nx >= x0 && ny >= y0 && nx < x1 && ny < y1) data[(ny - y0) * w + nx - x0] = 1
++      }
++    }
++  return { x: x0, y: y0, width: w, height: h, data }
++}
++
++export interface AutoFound {
++  cls: number
++  conf: number
++  /** 넓히기 전 칠할 자리 (흰색 근처 판정에 쓴 것) */
++  region: MaskRegion
++}
++
++export interface AutoDecodeResult {
++  /** 칠할 부위 중 흰색 근처가 아닌 감지 — 확신도 순 */
++  found: AutoFound[]
++  /** 흰색 근처라 버린 감지 수 */
++  whiteSkipped: number
++}
++
++/** 모델 출력 두 개를 칠할 부위 목록으로 (넓히기 전) */
++export function decodeAuto(
++  out0: Float32Array,
++  anchors: number,
++  proto: Float32Array,
++  protoH: number,
++  protoW: number,
++  box: Letterbox,
++  rgb: Uint8Array,
++  width: number,
++  height: number,
++  conf = AUTO_CONF
++): AutoDecodeResult {
++  const found: AutoFound[] = []
++  let whiteSkipped = 0
++  for (const det of decodeDetections(out0, anchors, box, width, height, conf)) {
++    if (!AUTO_TARGETS.has(det.cls)) continue
++    const region = detectionMask(det, proto, protoH, protoW, width, height)
++    if (!region) continue
++    if (mostlyWhite(region, rgb, width)) {
++      whiteSkipped++
++      continue
++    }
++    found.push({ cls: det.cls, conf: det.conf, region })
++  }
++  return { found, whiteSkipped }
++}
++
++/** 여러 자리를 그림 크기 알파(0/255) 한 장으로 합친다 */
++export function unionAlpha(regions: MaskRegion[], width: number, height: number): Uint8Array {
++  const alpha = new Uint8Array(width * height)
++  for (const r of regions)
++    for (let y = 0; y < r.height; y++)
++      for (let x = 0; x < r.width; x++)
++        if (r.data[y * r.width + x]) alpha[(r.y + y) * width + r.x + x] = 255
++  return alpha
++}
++
++// ── 태그 ──────────────────────────────────────────────────
++
++export const AUTO_TAG_DEFAULT = 'censored'
++
++/** 대상 태그 칸 — 쉼표로 나눈 여러 태그. 비면 기본값 */
++export function parseTags(raw: string | null | undefined): string[] {
++  const tags = (raw ?? '')
++    .split(',')
++    .map((t) => t.trim().toLowerCase())
++    .filter(Boolean)
++  return tags.length > 0 ? [...new Set(tags)] : [AUTO_TAG_DEFAULT]
++}
++
++const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
++
++/**
++ * 프롬프트에 대상 태그가 단어로 들어 있는지 — 'penis censored'처럼 앞에 말이 붙어도 맞고,
++ * 'uncensored'처럼 다른 단어의 일부면 아니다. 띄어쓰기와 밑줄은 같게 본다.
++ */
++export function hasTag(prompt: string, tags: string[]): boolean {
++  const text = prompt.toLowerCase()
++  return tags.some((tag) => {
++    const body = tag
++      .split(/[\s_]+/)
++      .filter(Boolean)
++      .map(escape)
++      .join('[\\s_]+')
++    return body !== '' && new RegExp(`(^|[^a-z0-9])${body}(?=$|[^a-z0-9])`).test(text)
++  })
++}
++
++/** 그림의 보낸 요청(payload_json)에서 긍정 프롬프트만 모은다 — 네거티브는 보지 않는다 */
++export function positivePrompt(payloadJson: string | null | undefined): string {
++  let body: unknown
++  try {
++    body = JSON.parse(payloadJson ?? '')
++  } catch {
++    return ''
++  }
++  if (!body || typeof body !== 'object') return ''
++  const parts: string[] = []
++  const add = (v: unknown): void => {
++    if (typeof v === 'string' && v.trim()) parts.push(v)
++  }
++  const root = body as Record<string, unknown>
++  add(root.input)
++  add(root.prompt)
++  const params = root.parameters as Record<string, unknown> | undefined
++  const caption = (params?.v4_prompt as Record<string, unknown> | undefined)?.caption as
++    Record<string, unknown> | undefined
++  add(caption?.base_caption)
++  const chars = caption?.char_captions
++  if (Array.isArray(chars))
++    for (const c of chars) add((c as Record<string, unknown> | null)?.char_caption)
++  return parts.join('\n')
++}
+diff --git a/src/main/custom/censor-auto.ts b/src/main/custom/censor-auto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cddb6bcff7a82703a66e8e2f36e6033cde95ca6e
+--- /dev/null
++++ b/src/main/custom/censor-auto.ts
+@@ -0,0 +1,399 @@
++import { existsSync, statSync } from 'fs'
++import { createRequire } from 'node:module'
++import { extname } from 'path'
++import type * as Ort from 'onnxruntime-node'
++import type {
++  AutoCensorPlan,
++  AutoCensorProgress,
++  AutoCensorSummary,
++  CensorAutoResult,
++  CensorPickResult
++} from '../../shared/types'
++import {
++  AUTO_PAD_DEFAULT,
++  AUTO_PAD_KEY,
++  AUTO_PAD_MAX,
++  AUTO_PAD_MIN
++} from '../../shared/custom-censor-auto'
++import { getSetting, setSetting } from '../db/settings'
++import { t } from '../i18n'
++import { isMemoryPath } from '../images/storage'
++import { getPresetName, listScenes } from '../scenes/repo'
++import sharp from '../sharp'
++import { censorStateOf, imagePayloadOf, saveCensorAuto } from './censor'
++import {
++  AUTO_CHANNELS,
++  AUTO_CLASSES,
++  AUTO_MASK_COEFS,
++  AUTO_SIZE,
++  AUTO_SUSPECT,
++  decodeAuto,
++  dilate,
++  hasTag,
++  letterboxInput,
++  letterboxOf,
++  parseTags,
++  positivePrompt,
++  unionAlpha,
++  type AutoDecodeResult,
++  type MaskRegion
++} from './censor-auto-core'
++
++/**
++ * [custom] 딸깍 검열 — 관리자 검열본으로 더 가르친 감지 모델(YOLO 분할, ONNX)로 칠할 자리를 한 번에 찾는다.
++ *
++ * - 모델 파일은 설치 파일에 넣지 않는다 (관리자 데이터로 만든 개인 모델). 관리자 PC의 .onnx 경로를 설정에 두고 읽는다.
++ *   경로는 파일 고르기나 요청 파일(`censorModel`)로 바꾼다. 파일이 바뀌면(크기·수정 시각) 다시 읽는다.
++ * - 한 장 딸깍: 검열 화면의 원본에서 찾아 칠할 모양(흰색 + 알파 PNG)을 돌려준다 — 칠하고 저장하는 건 화면이 한다.
++ * - 전체 딸깍: 프리셋의 씬마다 대표 이미지를 본다. 긍정 프롬프트에 대상 태그(기본 censored)가 있으면 칠해서
++ *   새 그림으로 저장하고 '확인 전 자동칠'로 표시한다. 태그가 없으면 칠하지 않고 의심만 알린다.
++ *   이미 칠한 그림은 건드리지 않는다.
++ */
++
++export const AUTO_MODEL_KEY = 'custom_censor_auto_model'
++export const AUTO_TAG_KEY = 'custom_censor_auto_tag'
++
++export function getAutoModelPath(): string {
++  return getSetting(AUTO_MODEL_KEY) ?? ''
++}
++
++export function getAutoPad(): number {
++  const raw = getSetting(AUTO_PAD_KEY)
++  if (raw === null || raw.trim() === '') return AUTO_PAD_DEFAULT
++  const n = Number(raw)
++  return Number.isInteger(n) && n >= AUTO_PAD_MIN && n <= AUTO_PAD_MAX ? n : AUTO_PAD_DEFAULT
++}
++
++export function getAutoTagText(): string {
++  return parseTags(getSetting(AUTO_TAG_KEY)).join(', ')
++}
++
++export function setAutoTagText(text: string): string {
++  const tags = parseTags(text)
++  setSetting(AUTO_TAG_KEY, tags.join(', '))
++  return tags.join(', ')
++}
++
++interface Model {
++  ort: typeof Ort
++  session: Ort.InferenceSession
++  input: string
++}
++
++let model: Promise<Model> | null = null
++let modelKey = ''
++
++function modelFile(): string | null {
++  const path = getAutoModelPath()
++  return path && existsSync(path) ? path : null
++}
++
++function loadModel(path: string): Promise<Model> {
++  const st = statSync(path)
++  const key = `${path}|${st.size}|${st.mtimeMs}`
++  if (model && modelKey === key) return model
++  modelKey = key
++  const loading = (async (): Promise<Model> => {
++    // 실행할 때 불러온다 — 이 모듈을 못 읽는 환경에서도 앱의 다른 기능은 그대로 돌게
++    const ort = createRequire(__filename)('onnxruntime-node') as typeof Ort
++    const session = await ort.InferenceSession.create(path, {
++      executionProviders: ['cpu'],
++      graphOptimizationLevel: 'all'
++    })
++    return { ort, session, input: session.inputNames[0] }
++  })()
++  model = loading
++  // 실패하면 다음에 다시 읽어 본다
++  loading.catch(() => {
++    if (model === loading) {
++      model = null
++      modelKey = ''
++    }
++  })
++  return loading
++}
++
++export interface AutoCensorPicture {
++  width: number
++  height: number
++  /** RGB (3채널) */
++  rgb: Buffer
++}
++type Picture = AutoCensorPicture
++
++/** 그림 한 장을 보고 칠할 부위를 돌려주는 것 (보통은 모델 파일, 시험에서는 바꿔 끼운다) */
++export type AutoCensorDetector = (
++  path: string
++) => Promise<{ pic: AutoCensorPicture; result: AutoDecodeResult }>
++
++let detectorOverride: AutoCensorDetector | null = null
++/** 시험용 — 모델 파일 대신 쓸 감지를 끼운다 (null = 모델 파일) */
++export function setAutoCensorDetector(detector: AutoCensorDetector | null): void {
++  detectorOverride = detector
++}
++
++/** 쓸 감지 — 모델 파일이 없으면 null */
++async function getDetector(): Promise<AutoCensorDetector | null> {
++  if (detectorOverride) return detectorOverride
++  const path = modelFile()
++  if (!path) return null
++  const m = await loadModel(path)
++  return (file) => detect(file, m)
++}
++
++export async function readPicture(path: string): Promise<Picture> {
++  const { data, info } = await sharp(path)
++    .removeAlpha()
++    .toColourspace('srgb')
++    .raw()
++    .toBuffer({ resolveWithObject: true })
++  return { width: info.width, height: info.height, rgb: data }
++}
++
++/** 그림 한 장을 모델에 넣어 칠할 부위를 찾는다 (넓히기 전) */
++async function detect(
++  path: string,
++  model: Model
++): Promise<{ pic: Picture; result: AutoDecodeResult }> {
++  const pic = await readPicture(path)
++  const box = letterboxOf(pic.width, pic.height)
++  const input = letterboxInput(pic.rgb, pic.width, pic.height, box)
++  const out = await model.session.run({
++    [model.input]: new model.ort.Tensor('float32', input, [1, 3, AUTO_SIZE, AUTO_SIZE])
++  })
++  const tensors = Object.values(out)
++  const det = tensors.find((x) => x.dims.length === 3)
++  const proto = tensors.find((x) => x.dims.length === 4)
++  if (!det || !proto || det.dims[1] !== AUTO_CHANNELS || proto.dims[1] !== AUTO_MASK_COEFS)
++    throw new Error(t('ui.customAutoCensorBadModelValue', det ? det.dims.join('×') : '?'))
++  const result = decodeAuto(
++    det.data as Float32Array,
++    Number(det.dims[2]),
++    proto.data as Float32Array,
++    Number(proto.dims[2]),
++    Number(proto.dims[3]),
++    box,
++    pic.rgb,
++    pic.width,
++    pic.height
++  )
++  return { pic, result }
++}
++
++/** 모델 파일이 이 기능에 맞는지 — 작은 그림 한 장을 넣어 출력 꼴을 본다 */
++export async function checkAutoModel(path: string): Promise<void> {
++  if (!existsSync(path) || extname(path).toLowerCase() !== '.onnx')
++    throw new Error(t('ui.customAutoCensorNoModelFileValue', path))
++  const m = await loadModel(path)
++  const blank = Buffer.alloc(64 * 64 * 3, 128)
++  const box = letterboxOf(64, 64)
++  const out = await m.session.run({
++    [m.input]: new m.ort.Tensor('float32', letterboxInput(blank, 64, 64, box), [
++      1,
++      3,
++      AUTO_SIZE,
++      AUTO_SIZE
++    ])
++  })
++  const tensors = Object.values(out)
++  const det = tensors.find((x) => x.dims.length === 3)
++  const proto = tensors.find((x) => x.dims.length === 4)
++  if (!det || !proto || det.dims[1] !== AUTO_CHANNELS || proto.dims[1] !== AUTO_MASK_COEFS)
++    throw new Error(t('ui.customAutoCensorBadModelValue', det ? det.dims.join('×') : '?'))
++}
++
++/** 모델 파일을 바꾼다 — 써 볼 수 있는 파일일 때만 */
++export async function setAutoModelPath(path: string): Promise<string> {
++  await checkAutoModel(path)
++  setSetting(AUTO_MODEL_KEY, path)
++  return path
++}
++
++/** 칠할 자리를 흰색 + 알파 PNG 모양으로 (화면이 칠 레이어에 그대로 그린다) */
++async function regionShape(region: MaskRegion): Promise<CensorPickResult['shapes'][number]> {
++  const alpha = Buffer.alloc(region.width * region.height)
++  for (let i = 0; i < alpha.length; i++) alpha[i] = region.data[i] ? 255 : 0
++  const raw = { raw: { width: region.width, height: region.height, channels: 1 as const } }
++  const png = await sharp(alpha, raw).joinChannel(alpha, raw).png().toBuffer()
++  return {
++    x: region.x,
++    y: region.y,
++    width: region.width,
++    height: region.height,
++    png: png.toString('base64')
++  }
++}
++
++const round2 = (n: number): number => Math.round(n * 100) / 100
++
++/** 한 장 딸깍 — 그림(원본)에서 칠할 모양들을 찾는다. 모델 파일이 없으면 needModel */
++export async function autoCensorShapes(filePath: string, pad?: number): Promise<CensorAutoResult> {
++  const padding =
++    pad !== undefined && Number.isInteger(pad) && pad >= AUTO_PAD_MIN && pad <= AUTO_PAD_MAX
++      ? pad
++      : getAutoPad()
++  const detector = await getDetector()
++  if (!detector) return { needModel: true, shapes: [], found: [], whiteSkipped: 0 }
++  const { pic, result } = await detector(filePath)
++  return {
++    shapes: await Promise.all(
++      result.found.map((f) => regionShape(dilate(f.region, padding, pic.width, pic.height)))
++    ),
++    found: result.found.map((f) => ({ part: AUTO_CLASSES[f.cls], conf: round2(f.conf) })),
++    whiteSkipped: result.whiteSkipped
++  }
++}
++
++// ── 전체 딸깍 ────────────────────────────────────────────────
++
++export interface AutoCensorHooks {
++  progress?: (progress: AutoCensorProgress) => void
++  /** 씬에 칠한 그림을 저장했다 (목록·카드 새로 고침) */
++  painted?: (sceneId: number, filePath: string) => void
++}
++
++let hooks: AutoCensorHooks = {}
++export function setAutoCensorHooks(next: AutoCensorHooks): void {
++  hooks = next
++}
++
++let running = false
++let cancelRequested = false
++
++/** 돌고 있는 전체 딸깍을 멈춘다 (지금 장까지 하고 멈춘다) */
++export function cancelAutoCensor(): boolean {
++  if (running) cancelRequested = true
++  return running
++}
++
++export function isAutoCensorRunning(): boolean {
++  return running
++}
++
++/** 대표 이미지가 칠할 대상인지 — 그림이 없음·이미 칠함·태그 있음·태그 없음 */
++function sceneKind(
++  thumbnailPath: string,
++  tags: string[]
++): 'noImage' | 'already' | 'tagged' | 'untagged' {
++  if (!thumbnailPath || isMemoryPath(thumbnailPath) || !existsSync(thumbnailPath)) return 'noImage'
++  if (censorStateOf(thumbnailPath)) return 'already'
++  return hasTag(positivePrompt(imagePayloadOf(thumbnailPath)), tags) ? 'tagged' : 'untagged'
++}
++
++/** 누르기 전에 보여 줄 수 — 모델 없이 DB만 본다 */
++export function planAutoCensor(presetId: number, tagText?: string): AutoCensorPlan {
++  const tags = parseTags(tagText ?? getSetting(AUTO_TAG_KEY))
++  const plan: AutoCensorPlan = {
++    preset: getPresetName(presetId) ?? '',
++    total: 0,
++    tagged: 0,
++    untagged: 0,
++    already: 0,
++    noImage: 0,
++    tags: tags.join(', '),
++    model: modelFile() ?? ''
++  }
++  for (const scene of listScenes(presetId)) {
++    plan.total++
++    plan[sceneKind(scene.thumbnailPath, tags)]++
++  }
++  return plan
++}
++
++/**
++ * 프리셋의 씬을 한 장씩 본다. 태그가 있으면 칠하고, 없으면 확신도 AUTO_SUSPECT 이상일 때 의심으로 올린다.
++ * 한 번에 하나만 돈다.
++ */
++export async function runAutoCensorPreset(
++  presetId: number,
++  opts: { tagText?: string } = {}
++): Promise<AutoCensorSummary> {
++  if (running) throw new Error(t('ui.customAutoCensorBusy'))
++  const preset = getPresetName(presetId)
++  if (preset == null) throw new Error(t('ui.customRequestPresetNotFoundValue', String(presetId)))
++  // 모델을 읽는 사이에 또 누르지 않게 먼저 잡아 둔다
++  running = true
++  let detector: AutoCensorDetector | null
++  try {
++    detector = await getDetector()
++  } catch (e) {
++    running = false
++    throw e
++  }
++  if (!detector) {
++    running = false
++    throw new Error(t('ui.customAutoCensorNoModel'))
++  }
++  const tags = parseTags(opts.tagText ?? getSetting(AUTO_TAG_KEY))
++  const pad = getAutoPad()
++  cancelRequested = false
++  let done = 0
++  let total = 0
++  const summary: AutoCensorSummary = {
++    presetId,
++    preset,
++    tags: tags.join(', '),
++    total: 0,
++    painted: [],
++    already: 0,
++    none: [],
++    untagged: 0,
++    suspects: [],
++    failed: [],
++    noImage: 0,
++    canceled: false
++  }
++  try {
++    const scenes = listScenes(presetId)
++    summary.total = total = scenes.length
++    for (const scene of scenes) {
++      if (cancelRequested) {
++        summary.canceled = true
++        break
++      }
++      hooks.progress?.({ presetId, preset, done, total, scene: scene.name })
++      try {
++        const kind = sceneKind(scene.thumbnailPath, tags)
++        if (kind === 'noImage') summary.noImage++
++        else if (kind === 'already') summary.already++
++        else {
++          const { pic, result } = await detector(scene.thumbnailPath)
++          if (kind === 'untagged') {
++            summary.untagged++
++            const top = result.found.find((f) => f.conf >= AUTO_SUSPECT)
++            if (top)
++              summary.suspects.push({
++                scene: scene.name,
++                part: AUTO_CLASSES[top.cls],
++                conf: round2(top.conf)
++              })
++          } else if (result.found.length === 0) summary.none.push(scene.name)
++          else {
++            const alpha = unionAlpha(
++              result.found.map((f) => dilate(f.region, pad, pic.width, pic.height)),
++              pic.width,
++              pic.height
++            )
++            const saved = await saveCensorAuto(scene.thumbnailPath, alpha)
++            if (saved.created) {
++              summary.painted.push(scene.name)
++              if (saved.sceneId != null) hooks.painted?.(saved.sceneId, saved.filePath)
++            } else summary.already++
++          }
++        }
++      } catch (e) {
++        summary.failed.push({
++          scene: scene.name,
++          reason: e instanceof Error ? e.message : String(e)
++        })
++      }
++      done++
++    }
++    return summary
++  } finally {
++    running = false
++    cancelRequested = false
++    // 끝났거나 멈췄거나 실패했어도 화면의 진행 표시를 끈다
++    hooks.progress?.({ presetId, preset, done, total, scene: '', finished: true })
++  }
++}
+diff --git a/src/main/custom/censor-request.ts b/src/main/custom/censor-request.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..349aabd292678f5d77f6e79a77c7fc90408772dc
+--- /dev/null
++++ b/src/main/custom/censor-request.ts
+@@ -0,0 +1,53 @@
++import { dirname, isAbsolute, resolve } from 'path'
++import type { WatchRequestEvent } from '../../shared/types'
++import { t } from '../i18n'
++import { listPresets } from '../scenes/repo'
++import { runAutoCensorPreset, setAutoModelPath } from './censor-auto'
++
++/**
++ * [custom] 요청 파일로 딸깍 검열.
++ * - `{ "action": "censorModel", "path": "F:\\…\\model.onnx" }` — 딸깍 모델 파일을 바꾼다 (써 볼 수 있는 파일일 때만).
++ *   상대 경로는 요청 파일 기준. 학습 방에서 새 모델을 만들면 이걸로 넣는다.
++ * - `{ "action": "autoCensor", "preset": "이름", "tag": "censored" }` — 전체 딸깍. tag가 없으면 설정한 대상 태그.
++ *   결과(칠함·이미 검열·찾은 곳 없음·의심·실패)는 결과 파일의 autoCensor에 남는다.
++ */
++
++type Body = Record<string, unknown>
++const norm = (s: string): string => s.normalize('NFC').trim().toLowerCase()
++
++/** 딸깍 요청이면 처리하고 true (결과와 오류는 event에 적는다) */
++export async function runCensorRequest(
++  body: Body,
++  event: WatchRequestEvent,
++  requestPath: string
++): Promise<boolean> {
++  if (body.action === 'censorModel') {
++    const raw = typeof body.path === 'string' ? body.path.trim() : ''
++    if (!raw) {
++      event.errors.push(t('ui.customAutoCensorNoModel'))
++      return true
++    }
++    const path = isAbsolute(raw) ? raw : resolve(dirname(requestPath), raw)
++    event.censorModel = await setAutoModelPath(path)
++    return true
++  }
++  if (body.action === 'autoCensor') {
++    const name = typeof body.preset === 'string' ? body.preset.trim() : ''
++    if (!name) {
++      event.errors.push(t('ui.customRequestNoPreset'))
++      return true
++    }
++    const presets = listPresets()
++    const preset =
++      presets.find((p) => p.name.trim() === name) ??
++      presets.find((p) => norm(p.name) === norm(name))
++    if (!preset) {
++      event.errors.push(t('ui.customRequestPresetNotFoundValue', name))
++      return true
++    }
++    const tag = typeof body.tag === 'string' && body.tag.trim() ? body.tag : undefined
++    event.autoCensor = await runAutoCensorPreset(preset.id, { tagText: tag })
++    return true
++  }
++  return false
++}
 diff --git a/src/main/custom/censor-sam.ts b/src/main/custom/censor-sam.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..65067a8f2446be8ea69275e32ff2e51f03e9bdd1
@@ -814,10 +1737,10 @@ index 0000000000000000000000000000000000000000..cc7365687c6675e105ddd8418491c40d
 +}
 diff --git a/src/main/custom/censor.ts b/src/main/custom/censor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8fe47e097
+index 0000000000000000000000000000000000000000..84140f4a3942de453b404a8fb5584d0b5821eb7c
 --- /dev/null
 +++ b/src/main/custom/censor.ts
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,323 @@
 +import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 +import { extname } from 'path'
 +import type { CensorOpenResult, CensorSaveResult } from '../../shared/types'
@@ -835,18 +1758,32 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 + * - 그 그림을 다시 고치면 새 파일을 또 만들지 않고 그 파일만 다시 쓴다. 지우개가 원본을 되살릴 수 있게
 + *   원본 경로와 칠한 자리(마스크)를 custom_censor에 남긴다.
 + * - 흰칠은 RGB만 바꾼다. 알파(NAI 숨김 메타데이터)와 PNG 글자 청크(프롬프트)는 그대로 옮긴다.
++ * - 전체 딸깍이 칠한 그림은 사람이 확인하기 전까지 `auto = 1`이고, WebP면 EXIF ImageDescription에
++ *   `nais3-auto-censor`를 남긴다 (검열 학습이 확인 안 된 그림을 정답으로 배우지 않게). 사람이 고치거나
++ *   `확인`을 누르면 표시 없이 다시 쓴다.
 + */
 +
++/** 확인 전 자동칠 표시 — 학습 쪽 collect.py가 이 값이 있는 그림을 뺀다 */
++export const AUTO_CENSOR_MARK = 'nais3-auto-censor'
++
++let schemaFor: unknown = null
 +function censorDb(): ReturnType<typeof getDb> {
 +  const db = getDb()
++  if (schemaFor === db) return db
 +  db.exec(`
 +    CREATE TABLE IF NOT EXISTS custom_censor (
 +      image_id INTEGER PRIMARY KEY,
 +      file_path TEXT NOT NULL,
 +      source_path TEXT NOT NULL,
-+      mask BLOB NOT NULL
++      mask BLOB NOT NULL,
++      auto INTEGER NOT NULL DEFAULT 0
 +    )
 +  `)
++  // 딸깍 전에 만든 표 — 자동칠 표시 칸을 더한다
++  const columns = db.prepare('PRAGMA table_info(custom_censor)').all() as { name: string }[]
++  if (!columns.some((c) => c.name === 'auto'))
++    db.exec('ALTER TABLE custom_censor ADD COLUMN auto INTEGER NOT NULL DEFAULT 0')
++  schemaFor = db
 +  return db
 +}
 +
@@ -866,6 +1803,7 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +  file_path: string
 +  source_path: string
 +  mask: Buffer
++  auto: number
 +}
 +
 +function imageByPath(filePath: string): ImageRow | undefined {
@@ -896,12 +1834,26 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +  // 원본이 옮겨졌거나 지워졌으면 칠한 그림을 바탕으로 쓴다 (그때는 지우개로 되살릴 수 없다)
 +  const basePath = saved && existsSync(saved.source_path) ? saved.source_path : filePath
 +  const meta = await sharp(basePath).metadata()
++  const reopened = !!saved && basePath !== filePath
 +  return {
 +    basePath,
 +    width: meta.width ?? 0,
 +    height: meta.height ?? 0,
-+    maskBase64: saved && basePath !== filePath ? saved.mask.toString('base64') : null
++    maskBase64: reopened ? saved.mask.toString('base64') : null,
++    auto: reopened && saved.auto === 1
 +  }
++}
++
++/** 그림의 검열 상태 — 사람이 칠한 그림, 확인 전 자동칠, 칠하지 않은 그림(null) */
++export function censorStateOf(filePath: string): 'manual' | 'auto' | null {
++  const row = imageByPath(filePath)
++  const saved = row ? censorOf(row) : undefined
++  return saved ? (saved.auto === 1 ? 'auto' : 'manual') : null
++}
++
++/** 그림을 뽑을 때 보낸 요청 (태그를 볼 때 쓴다) */
++export function imagePayloadOf(filePath: string): string | null {
++  return imageByPath(filePath)?.payload_json ?? null
 +}
 +
 +/** 바탕 그림을 data: 주소로 — 화면이 픽셀을 읽을 수 있게 (그림 폴더 안의 파일만) */
@@ -962,14 +1914,26 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +  maskPng: Buffer,
 +  format: 'png' | 'webp'
 +): Promise<{ image: Buffer; mask: Buffer; painted: boolean }> {
-+  const { data, info } = await sharp(base).raw().toBuffer({ resolveWithObject: true })
-+  const { width, height, channels } = info
++  const meta = await sharp(base).metadata()
 +  const alpha = await sharp(maskPng)
 +    .ensureAlpha()
 +    .extractChannel(3)
-+    .resize(width, height, { fit: 'fill' })
++    .resize(meta.width, meta.height, { fit: 'fill' })
 +    .raw()
 +    .toBuffer()
++  return paintAlpha(base, alpha, format, false)
++}
++
++/** 칠한 정도(0~255) 한 채널로 흰칠한다. mark = 확인 전 자동칠 표시를 남김 (WebP만) */
++async function paintAlpha(
++  base: Buffer,
++  alpha: Buffer,
++  format: 'png' | 'webp',
++  mark: boolean
++): Promise<{ image: Buffer; mask: Buffer; painted: boolean }> {
++  const { data, info } = await sharp(base).raw().toBuffer({ resolveWithObject: true })
++  const { width, height, channels } = info
++  if (alpha.length !== width * height) throw new Error(t('ui.customCensorNoImage'))
 +  const color = Math.min(channels, 3)
 +  let painted = false
 +  for (let p = 0, i = 0; p < alpha.length; p++, i += channels) {
@@ -980,9 +1944,12 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +      data[i + c] = a === 255 ? 255 : Math.round(data[i + c] + ((255 - data[i + c]) * a) / 255)
 +  }
 +  const raw = sharp(data, { raw: { width, height, channels } })
++  const webp = raw.webp({ lossless: true })
 +  const image =
 +    format === 'webp'
-+      ? await raw.webp({ lossless: true }).toBuffer()
++      ? await (
++          mark ? webp.withExif({ IFD0: { ImageDescription: AUTO_CENSOR_MARK } }) : webp
++        ).toBuffer()
 +      : copyPngMeta(base, await raw.png().toBuffer())
 +  // 다시 열 때 쓸 마스크 — 한 채널 PNG로 작게
 +  const mask = await sharp(alpha, { raw: { width, height, channels: 1 } })
@@ -1031,12 +1998,43 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +      await thumbnailOf(result.image),
 +      row.id
 +    )
-+    db.prepare('UPDATE custom_censor SET mask = ? WHERE image_id = ?').run(result.mask, row.id)
++    // 사람이 보고 저장했다 — 자동칠 표시는 위에서 다시 쓰면서 빠졌다
++    db.prepare('UPDATE custom_censor SET mask = ?, auto = 0 WHERE image_id = ?').run(
++      result.mask,
++      row.id
++    )
 +    return { filePath: row.file_path, sceneId: row.scene_id, created: false }
 +  }
 +
 +  const result = await paintWhite(readFileSync(row.file_path), maskPng, format)
-+  // 아무것도 칠하지 않았으면 새 그림을 만들지 않는다
++  return saveCopy(row, result, format, false)
++}
++
++/**
++ * 전체 딸깍 — 칠하지 않은 그림에 칠한 자리(알파, 그림과 같은 크기)를 칠해 새 그림으로 저장하고
++ * 확인 전 자동칠로 표시한다. 이미 칠한 그림은 건드리지 않는다.
++ */
++export function saveCensorAuto(filePath: string, alpha: Uint8Array): Promise<CensorSaveResult> {
++  const run = chain.then(async () => {
++    const row = imageByPath(filePath)
++    if (!row) throw new Error(t('ui.customCensorNoImage'))
++    if (censorOf(row)) return { filePath: row.file_path, sceneId: row.scene_id, created: false }
++    const format = extname(row.file_path).toLowerCase() === '.webp' ? 'webp' : 'png'
++    const result = await paintAlpha(readFileSync(row.file_path), Buffer.from(alpha), format, true)
++    return saveCopy(row, result, format, true)
++  })
++  chain = run.catch(() => undefined)
++  return run
++}
++
++/** 칠한 그림을 원본 옆에 새 그림으로 저장한다 — 아무것도 칠하지 않았으면 만들지 않는다 */
++async function saveCopy(
++  row: ImageRow,
++  result: { image: Buffer; mask: Buffer; painted: boolean },
++  format: 'png' | 'webp',
++  auto: boolean
++): Promise<CensorSaveResult> {
++  const db = censorDb()
 +  if (!result.painted) return { filePath: row.file_path, sceneId: row.scene_id, created: false }
 +  const scene = row.scene_id != null ? getScene(row.scene_id) : null
 +  const copy = await saveGeneratedImage({
@@ -1060,9 +2058,9 @@ index 0000000000000000000000000000000000000000..d3cc51e72ce2d544877a3851a4b4eeb8
 +      copy.id
 +    )
 +    db.prepare(
-+      `INSERT OR REPLACE INTO custom_censor (image_id, file_path, source_path, mask)
-+       VALUES (?, ?, ?, ?)`
-+    ).run(copy.id, copy.filePath, row.file_path, result.mask)
++      `INSERT OR REPLACE INTO custom_censor (image_id, file_path, source_path, mask, auto)
++       VALUES (?, ?, ?, ?, ?)`
++    ).run(copy.id, copy.filePath, row.file_path, result.mask, auto ? 1 : 0)
 +  })()
 +  return { filePath: copy.filePath, sceneId: copy.sceneId ?? null, created: true }
 +}
@@ -1855,10 +2853,10 @@ index 0000000000000000000000000000000000000000..2583cc068dadccbfdcaae6e57d333cfe
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9723b136a6e948e69190d2b520579129bac889d
+index 0000000000000000000000000000000000000000..dbaf54ad46d72fac754b009bba9fdcde91a7ef30
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,442 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
 +import { WATCH_AUTOGEN_KEY } from '../../shared/custom-watch'
@@ -1869,6 +2867,7 @@ index 0000000000000000000000000000000000000000..e9723b136a6e948e69190d2b52057912
 +import { getPresetName, listPresets, listScenes, sortPresetScenesByNumber } from '../scenes/repo'
 +import { parseFragmentRequest, runFragmentRequest } from './fragment-request'
 +import { runSceneRequest } from './scene-request'
++import { runCensorRequest } from './censor-request'
 +import sharp from '../sharp'
 +
 +/**
@@ -2222,8 +3221,23 @@ index 0000000000000000000000000000000000000000..e9723b136a6e948e69190d2b52057912
 +      event.errors.push(e instanceof Error ? e.message : String(e))
 +    }
 +  }
++  // 딸깍 검열 — censorModel / autoCensor
++  let censorRequest = false
++  if (body && typeof body !== 'string' && fragments === null && !sorting && !sceneRequest) {
++    try {
++      censorRequest = await runCensorRequest(body, event, path)
++    } catch (e) {
++      censorRequest = true
++      event.errors.push(e instanceof Error ? e.message : String(e))
++    }
++  }
 +  const request =
-+    raw && autoGenerate === null && fragments === null && !sorting && !sceneRequest
++    raw &&
++    autoGenerate === null &&
++    fragments === null &&
++    !sorting &&
++    !sceneRequest &&
++    !censorRequest
 +      ? parseTopSetRequest(raw)
 +      : null
 +  if (typeof request === 'string') event.errors.push(request)
@@ -2287,10 +3301,10 @@ index 0000000000000000000000000000000000000000..e9723b136a6e948e69190d2b52057912
 +}
 diff --git a/src/main/custom/watch-folder.ts b/src/main/custom/watch-folder.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8db5be8c32fc5cdf71d945fee5f62447e8179c8f
+index 0000000000000000000000000000000000000000..96290fcefaff2a40b7f8a2b8942f230555fbd3f9
 --- /dev/null
 +++ b/src/main/custom/watch-folder.ts
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,296 @@
 +import { readFileSync, readdirSync, statSync } from 'fs'
 +import { basename, extname, join } from 'path'
 +import type { WatchFolderConfig, WatchFolderEvent, WatchFolderFailure } from '../../shared/types'
@@ -2454,6 +3468,8 @@ index 0000000000000000000000000000000000000000..8db5be8c32fc5cdf71d945fee5f62447
 +  signature: string
 +  /** 수정 시각과 만든 시각 중 늦은 쪽 — 복사해 넣은 파일은 수정 시각이 옛날 그대로라 만든 시각도 본다 */
 +  touched: number
++  /** 수정 시각 — 쌓인 파일을 쓴 순서대로 불러올 때 쓴다 */
++  mtime: number
 +}
 +
 +function listJson(dir: string): Found[] {
@@ -2479,7 +3495,8 @@ index 0000000000000000000000000000000000000000..8db5be8c32fc5cdf71d945fee5f62447
 +          out.push({
 +            file: child,
 +            signature: `${st.size}:${Math.round(st.mtimeMs)}`,
-+            touched: Math.max(st.mtimeMs, st.birthtimeMs || 0)
++            touched: Math.max(st.mtimeMs, st.birthtimeMs || 0),
++            mtime: st.mtimeMs
 +          })
 +        } catch {
 +          // 방금 지워진 파일
@@ -2488,7 +3505,11 @@ index 0000000000000000000000000000000000000000..8db5be8c32fc5cdf71d945fee5f62447
 +    }
 +  }
 +  walk('', 0)
-+  return out.sort((a, b) => a.file.localeCompare(b.file))
++  // 여러 파일이 쌓였다가 한꺼번에 들어와도 쓴 순서대로 — 이름순이면 v10이 v9보다 먼저 들어가
++  // 옛 v9가 나중에 덮어쓴다. 같은 시각이면 숫자를 크기로 비교한 이름순(v9 → v10)
++  return out.sort(
++    (a, b) => a.mtime - b.mtime || a.file.localeCompare(b.file, undefined, { numeric: true })
++  )
 +}
 +
 +/** 파일별 직전 확인 값 — 크기·수정 시각이 두 번 연속 같아야(다 써진 뒤) 처리한다 */
@@ -2787,7 +3808,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..a6a32473f5c6e24b036ff3c6c71264c1
      enabled: getSetting('gen_delay_random_enabled') === '1',
      minusMs: Number.isFinite(savedDelayMinus) ? savedDelayMinus : 0,
 diff --git a/src/main/ipc.ts b/src/main/ipc.ts
-index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1992c6282 100644
+index a4f58395a2cae0e254fedaed86ad518faf584339..4abf4b62dee4a8e207e952a52b2a2ade244d0e36 100644
 --- a/src/main/ipc.ts
 +++ b/src/main/ipc.ts
 @@ -107,6 +107,12 @@ import {
@@ -2803,7 +3824,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
    deleteScene,
    reorderScenes,
    setReserveAll,
-@@ -129,6 +135,41 @@ import {
+@@ -129,6 +135,53 @@ import {
    importScenesJson,
    exportZip
  } from './scenes/repo'
@@ -2827,6 +3848,18 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
 +} from './custom/top-set'
 +import { openCensor, readCensorBase, saveCensor } from './custom/censor'
 +import { pickShape, warmSam } from './custom/censor-sam'
++import {
++  autoCensorShapes,
++  cancelAutoCensor,
++  getAutoModelPath,
++  getAutoTagText,
++  isAutoCensorRunning,
++  planAutoCensor,
++  runAutoCensorPreset,
++  setAutoCensorHooks,
++  setAutoModelPath,
++  setAutoTagText
++} from './custom/censor-auto'
 +import { getPresetFolders, renamePresetFolder, setPresetFolder } from './custom/preset-folders'
 +import {
 +  getFragmentNegatives,
@@ -2845,7 +3878,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
  import {
    listPromptPresets,
    createPromptPreset,
-@@ -188,7 +229,7 @@ import {
+@@ -188,7 +241,7 @@ import {
    scenesRoot
  } from './images/storage'
  import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'fs'
@@ -2854,7 +3887,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
  import sharp from './sharp'
  import { verifyToken } from './nai/client'
  import { t } from './i18n'
-@@ -320,6 +361,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -320,6 +373,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        reason: 'added',
        label: account.label
      })
@@ -2862,7 +3895,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
      return { ...result, accountId: account.id, label: account.label }
    })
    handle('nai:setActiveAccount', async ({ id }) => {
-@@ -350,6 +392,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -350,6 +404,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        () => {
          const activeId = deleteNaiAccount(id)
          broadcast('nai:accountChanged', { accountId: activeId, reason: 'deleted' })
@@ -2870,7 +3903,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
          return { activeId, locked: false, lockReason: null }
        },
        (lockReason) => ({ activeId: null, locked: true, lockReason })
-@@ -566,6 +609,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -566,6 +621,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    handle('scenes:delete', ({ id }) => {
      deleteScene(id)
    })
@@ -2883,7 +3916,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
    handle('scenes:reorder', ({ ids }) => {
      reorderScenes(ids)
    })
-@@ -645,7 +694,126 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -645,7 +706,152 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
  
    handle('scenes:exportJson', async ({ presetId }) => ({ saved: await exportScenesJson(presetId) }))
    handle('scenes:importJson', ({ presetId }) => importScenesJson(presetId))
@@ -2982,6 +4015,32 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
 +  handle('custom:censorPick', ({ filePath, x, y }) => pickShape(samDeps, filePath, x, y))
 +  handle('custom:censorWarm', () => warmSam(samDeps))
 +  handle('custom:censorBase', ({ filePath }) => ({ dataUrl: readCensorBase(filePath) }))
++  // [custom] 딸깍 검열 — 학습한 감지 모델로 칠할 자리를 찾는다 (모델은 관리자 PC의 .onnx, 설치 파일에 없음)
++  setAutoCensorHooks({
++    progress: (progress) => broadcast('custom:censorAutoProgress', progress),
++    painted: (sceneId, filePath) => broadcast('scenes:changed', { sceneId, filePath })
++  })
++  handle('custom:censorAuto', ({ filePath, pad }) => autoCensorShapes(filePath, pad))
++  handle('custom:censorAutoPickModel', async () => {
++    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
++    const result = await showOpenDialog(win, {
++      title: t('ui.customAutoCensorPickModel'),
++      properties: ['openFile'],
++      filters: [{ name: 'ONNX', extensions: ['onnx'] }]
++    })
++    if (result.canceled || result.filePaths.length === 0)
++      return { path: getAutoModelPath(), canceled: true }
++    return { path: await setAutoModelPath(result.filePaths[0]) }
++  })
++  handle('custom:censorAutoConfig', () => ({
++    model: getAutoModelPath(),
++    tags: getAutoTagText(),
++    running: isAutoCensorRunning()
++  }))
++  handle('custom:censorAutoSetTags', ({ tags }) => ({ tags: setAutoTagText(tags) }))
++  handle('custom:censorAutoPlan', ({ presetId }) => planAutoCensor(presetId))
++  handle('custom:censorAutoRun', ({ presetId }) => runAutoCensorPreset(presetId))
++  handle('custom:censorAutoCancel', () => ({ running: cancelAutoCensor() }))
 +  handle('custom:topSetPickDir', async () => {
 +    const dir = await pickTopSetDir()
 +    return dir ? { dir } : { dir: getTopSetDir(), canceled: true }
@@ -3010,7 +4069,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
  
    handle('settings:get', ({ key }) => ({ value: getSetting(key) }))
    handle('settings:set', ({ key, value }) => {
-@@ -731,19 +899,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -731,19 +937,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
      if (isUnderImagesRoot(filePath)) shell.showItemInFolder(filePath)
    })
  
@@ -3051,7 +4110,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..11d06734fa540cf52c2dc0c5a31d52a1
      else copyFileSync(filePath, result.filePath)
      return { saved: true }
    })
-@@ -1125,6 +1310,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -1125,6 +1348,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    })
  
    bindSceneReservationRecovery(ctx.queue, () => broadcast('scenes:reservationsChanged', {}))
@@ -4274,6 +5333,234 @@ index 051132804e1e5abee3fadb5bd95a727f4e7a051b..ae2585231be530a453981360d830cc45
            itemClassName={(char) =>
              cn(
                'transition-colors hover:border-muted/60', // F2: 호버 강조
+diff --git a/src/renderer/src/components/custom-auto-censor.tsx b/src/renderer/src/components/custom-auto-censor.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..bba62e51e000c30571a784403a5cbee1bc95588d
+--- /dev/null
++++ b/src/renderer/src/components/custom-auto-censor.tsx
+@@ -0,0 +1,222 @@
++import { FileCog, Loader2, Square, Tags, WandSparkles } from 'lucide-react'
++import { useEffect, useState } from 'react'
++import type { AutoCensorProgress, AutoCensorSummary } from '@shared/types'
++import { useT } from '../lib/i18n'
++import { askConfirm, askText } from '../stores/dialog-store'
++import { toast } from '../stores/toast-store'
++import { Button } from './ui/button'
++import {
++  ContextMenu,
++  ContextMenuContent,
++  ContextMenuItem,
++  ContextMenuSeparator,
++  ContextMenuTrigger
++} from './ui/context-menu'
++import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
++import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
++
++const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
++const fileName = (path: string): string => path.split(/[\\/]/).pop() ?? path
++
++/**
++ * [custom] 전체 딸깍 — 이 프리셋의 씬마다 대표 이미지를 학습한 감지 모델로 본다.
++ * 긍정 프롬프트에 대상 태그(기본 censored)가 있으면 칠해서 '자동칠 · 확인 전'으로 저장하고,
++ * 태그가 없으면 칠하지 않고 의심만 알린다. 이미 칠한 그림은 건너뛴다.
++ * 우클릭(길게 누르기) = 모델 파일·대상 태그 바꾸기, 돌고 있으면 멈추기.
++ */
++export function AutoCensorButton({ presetId }: { presetId: number | null }): React.JSX.Element {
++  const t = useT()
++  const [progress, setProgress] = useState<AutoCensorProgress | null>(null)
++  const [config, setConfig] = useState<{ model: string; tags: string } | null>(null)
++  // 끝난 뒤 이름을 봐야 하는 것 (의심·찾은 곳 없음·실패) — 확인 버튼 하나짜리 창
++  const [result, setResult] = useState<string | null>(null)
++
++  // 진행 — 요청 파일로 돌릴 때도 온다
++  useEffect(
++    () =>
++      window.nais.on('custom:censorAutoProgress', (next) =>
++        setProgress(next.finished ? null : next)
++      ),
++    []
++  )
++
++  const pickModel = async (): Promise<boolean> => {
++    try {
++      const picked = await window.nais.invoke('custom:censorAutoPickModel', undefined)
++      if (picked.canceled) return false
++      toast(t('ui.customCensorAutoModelSetValue', fileName(picked.path)), 'success')
++      return true
++    } catch (e) {
++      toast(message(e), 'error')
++      return false
++    }
++  }
++
++  const report = (summary: AutoCensorSummary): void => {
++    toast(
++      t(
++        summary.canceled ? 'ui.customAutoCensorCanceledValue' : 'ui.customAutoCensorDoneValue',
++        summary.painted.length,
++        summary.already,
++        summary.none.length,
++        summary.suspects.length,
++        summary.failed.length
++      ),
++      summary.failed.length > 0 ? 'error' : 'success'
++    )
++    // 이름을 봐야 하는 것 (의심·찾은 곳 없음·실패)은 창으로 보여 준다
++    const lines: string[] = []
++    if (summary.suspects.length > 0)
++      lines.push(
++        t(
++          'ui.customAutoCensorSuspectsValue',
++          summary.suspects.map((s) => `${s.scene} (${s.part} ${s.conf})`).join(', ')
++        )
++      )
++    if (summary.none.length > 0)
++      lines.push(t('ui.customAutoCensorNoneValue', summary.none.join(', ')))
++    if (summary.failed.length > 0)
++      lines.push(
++        t(
++          'ui.customAutoCensorFailedValue',
++          summary.failed.map((f) => `${f.scene}: ${f.reason}`).join(' / ')
++        )
++      )
++    if (lines.length > 0) setResult(lines.join('\n\n'))
++  }
++
++  const run = async (): Promise<void> => {
++    if (presetId == null) return
++    if (progress) {
++      // 돌고 있으면 누르기 = 멈추기
++      if (
++        await askConfirm(t('ui.customAutoCensorStop'), {
++          confirmLabel: t('ui.customAutoCensorStop')
++        })
++      )
++        await window.nais.invoke('custom:censorAutoCancel', undefined)
++      return
++    }
++    try {
++      let plan = await window.nais.invoke('custom:censorAutoPlan', { presetId })
++      if (plan.tagged + plan.untagged === 0) {
++        toast(t('ui.customAutoCensorNothing'), 'info')
++        return
++      }
++      if (!plan.model) {
++        if (!(await pickModel())) return
++        plan = await window.nais.invoke('custom:censorAutoPlan', { presetId })
++      }
++      const ok = await askConfirm(t('ui.customAutoCensorConfirmTitleValue', plan.preset), {
++        message: t(
++          'ui.customAutoCensorConfirmMessageValue',
++          plan.tagged,
++          plan.untagged,
++          plan.already,
++          plan.tags
++        ),
++        confirmLabel: t('ui.customAutoCensorRun')
++      })
++      if (!ok) return
++      setProgress({ presetId, preset: plan.preset, done: 0, total: plan.total, scene: '' })
++      report(await window.nais.invoke('custom:censorAutoRun', { presetId }))
++    } catch (e) {
++      toast(message(e), 'error')
++    } finally {
++      setProgress(null)
++    }
++  }
++
++  const changeTags = async (): Promise<void> => {
++    const next = await askText(t('ui.customAutoCensorTagsPrompt'), config?.tags ?? '')
++    if (next === null) return
++    const { tags } = await window.nais.invoke('custom:censorAutoSetTags', { tags: next })
++    toast(t('ui.customAutoCensorTagsValue', tags), 'success')
++  }
++
++  const tip = progress
++    ? t('ui.customAutoCensorProgressValue', progress.done, progress.total)
++    : t('ui.customAutoCensorTip')
++
++  return (
++    <ContextMenu
++      onOpenChange={(open) => {
++        if (open)
++          void window.nais
++            .invoke('custom:censorAutoConfig', undefined)
++            .then(({ model, tags }) => setConfig({ model, tags }))
++      }}
++    >
++      <Tooltip>
++        <ContextMenuTrigger asChild>
++          <TooltipTrigger asChild>
++            <button
++              onClick={() => void run()}
++              disabled={presetId == null}
++              aria-label={tip}
++              aria-busy={progress != null}
++              className="flex h-8 min-w-8 items-center justify-center gap-1 rounded-md px-1.5 text-muted transition-colors hover:bg-surface-2 hover:text-ink disabled:opacity-35"
++            >
++              {progress ? (
++                <>
++                  <Loader2 size={16} className="animate-spin" />
++                  <span className="font-mono text-[11px] tabular-nums">
++                    {progress.done}/{progress.total}
++                  </span>
++                </>
++              ) : (
++                <WandSparkles size={16} />
++              )}
++            </button>
++          </TooltipTrigger>
++        </ContextMenuTrigger>
++        <TooltipContent>{tip}</TooltipContent>
++      </Tooltip>
++      <ContextMenuContent className="max-w-80">
++        <div className="truncate px-2 py-1 text-[11.5px] text-faint" title={config?.model ?? ''}>
++          {config === null
++            ? '…'
++            : config.model
++              ? t('ui.customAutoCensorModelValue', fileName(config.model))
++              : t('ui.customAutoCensorNoModelSet')}
++        </div>
++        <div className="truncate px-2 pb-1 text-[11.5px] text-faint">
++          {config ? t('ui.customAutoCensorTagsValue', config.tags) : '…'}
++        </div>
++        <ContextMenuSeparator />
++        <ContextMenuItem onSelect={() => void run()} disabled={progress != null}>
++          <WandSparkles size={13} /> {t('ui.customAutoCensorRun')}
++        </ContextMenuItem>
++        <ContextMenuItem onSelect={() => void pickModel()}>
++          <FileCog size={13} /> {t('ui.customAutoCensorChangeModel')}
++        </ContextMenuItem>
++        <ContextMenuItem onSelect={() => void changeTags()}>
++          <Tags size={13} /> {t('ui.customAutoCensorChangeTags')}
++        </ContextMenuItem>
++        {progress && (
++          <>
++            <ContextMenuSeparator />
++            <ContextMenuItem
++              onSelect={() => void window.nais.invoke('custom:censorAutoCancel', undefined)}
++            >
++              <Square size={13} /> {t('ui.customAutoCensorStop')}
++            </ContextMenuItem>
++          </>
++        )}
++      </ContextMenuContent>
++      <Dialog open={result !== null} onOpenChange={(open) => !open && setResult(null)}>
++        <DialogContent className="max-w-[440px] p-5">
++          <DialogTitle className="mb-2">{t('ui.customAutoCensorResultTitle')}</DialogTitle>
++          <p className="max-h-[50vh] overflow-y-auto whitespace-pre-line break-words text-[13px] leading-relaxed text-muted">
++            {result}
++          </p>
++          <div className="mt-5 flex justify-end">
++            <Button variant="accent" autoFocus onClick={() => setResult(null)}>
++              {t('ui.ok')}
++            </Button>
++          </div>
++        </DialogContent>
++      </Dialog>
++    </ContextMenu>
++  )
++}
 diff --git a/src/renderer/src/components/custom-autogen-toggle.tsx b/src/renderer/src/components/custom-autogen-toggle.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..331e7b6b88de47f5c9584b1c2bad3551fc6bede4
@@ -4317,10 +5604,10 @@ index 0000000000000000000000000000000000000000..331e7b6b88de47f5c9584b1c2bad3551
 +}
 diff --git a/src/renderer/src/components/custom-censor-stage.tsx b/src/renderer/src/components/custom-censor-stage.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b637526e8
+index 0000000000000000000000000000000000000000..a54eaa301708c8be095e436622fcaa100145fabe
 --- /dev/null
 +++ b/src/renderer/src/components/custom-censor-stage.tsx
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,989 @@
 +import {
 +  Brush,
 +  Eraser,
@@ -4334,10 +5621,18 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +  Plus,
 +  Shrink,
 +  Undo2,
++  WandSparkles,
 +  ZoomIn,
 +  ZoomOut
 +} from 'lucide-react'
 +import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
++import {
++  AUTO_PAD_DEFAULT,
++  AUTO_PAD_KEY,
++  AUTO_PAD_MAX,
++  AUTO_PAD_MIN,
++  stepPad
++} from '@shared/custom-censor-auto'
 +import type { CensorPickResult } from '@shared/types'
 +import { imageUrl } from '../lib/constants'
 +import {
@@ -4367,6 +5662,7 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +
 +const BRUSH_SETTING = intSetting(BRUSH_MIN, BRUSH_MAX)
 +const TOLERANCE_SETTING = intSetting(TOLERANCE_MIN, TOLERANCE_MAX)
++const PAD_SETTING = intSetting(AUTO_PAD_MIN, AUTO_PAD_MAX)
 +/** 마지막으로 고친 뒤 이만큼 손을 떼면 저장한다 */
 +const SAVE_DELAY_MS = 1200
 +const UNDO_MAX = 12
@@ -4402,6 +5698,8 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 + * Space·가운데 버튼으로 끌기 = 이동, Ctrl+Z = 되돌리기. `색 맞춤`을 켜면 붓이 처음 닿은 자리와 비슷한 색만 칠한다(지운다). 키 없이 쓰는 화면용으로 아래에 같은 도구 버튼이 있다.
 + * 원본 그림 위에 칠 레이어(흰색 + 알파)를 겹쳐 보여 주고, 손을 떼면 잠시 뒤 알아서 저장한다 —
 + * 원본은 그대로 두고 칠한 그림이 씬의 새 대표 이미지가 된다 (main/custom/censor.ts).
++ * `딸깍`(D) = 학습한 감지 모델이 찾은 자리를 한 번에 칠한다 (되돌리기 한 번). 전체 딸깍이 칠한 그림은
++ * '자동칠 · 확인 전'으로 열리고, 고치거나 `확인`을 누르면 표시가 빠진다 (main/custom/censor-auto.ts).
 + */
 +export function CensorStage({
 +  filePath
@@ -4471,7 +5769,11 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +      alive = false
 +    }
 +  }, [smart, basePath])
-+  const [busy, setBusy] = useState(false)
++  const [busy, setBusy] = useState<false | 'pick' | 'auto'>(false)
++  // 딸깍 칠 여유(px) — 찾은 자리를 이만큼 넓혀 칠한다 (전체 딸깍도 같은 값을 쓴다)
++  const [pad, setPad] = useStoredSetting(AUTO_PAD_KEY, AUTO_PAD_DEFAULT, PAD_SETTING)
++  // 전체 딸깍이 칠하고 아직 확인하지 않은 그림
++  const [autoPending, setAutoPending] = useState(false)
 +  const [undoCount, setUndoCount] = useState(0)
 +  const undo = useRef<ImageData[]>([])
 +  const [lastPick, setLastPick] = useState<{
@@ -4517,6 +5819,8 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +        })
 +        s.opened = saved.filePath
 +        useCensorStore.getState().bump(saved.filePath)
++        // 사람이 보고 저장했다 — 자동칠 표시가 빠진다
++        if (sessionRef.current === s) setAutoPending(false)
 +        setSaveState((now) => (now === 'saving' ? 'saved' : now))
 +      })
 +      .catch((error: unknown) => {
@@ -4559,6 +5863,7 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +        undo.current = []
 +        setUndoCount(0)
 +        setLastPick(null)
++        setAutoPending(opened.auto)
 +        dirty.current = false
 +        setSaveState('idle')
 +      } catch (error) {
@@ -4646,7 +5951,7 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +  const pick = async (x: number, y: number): Promise<void> => {
 +    const s = sessionRef.current
 +    if (!s || busy || x < 0 || y < 0 || x >= s.width || y >= s.height) return
-+    setBusy(true)
++    setBusy('pick')
 +    try {
 +      const result = await window.nais.invoke('custom:censorPick', {
 +        filePath: s.basePath,
@@ -4670,6 +5975,47 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +      setBusy(false)
 +    }
 +  }
++  // ── 딸깍 ─────────────────────────────────────────────────
++  /** 원본에서 칠할 자리를 모두 찾아 한 번에 칠한다 (되돌리기 한 번). 모델 파일이 없으면 먼저 고르게 한다 */
++  const autoPaint = async (): Promise<void> => {
++    const s = sessionRef.current
++    if (!s || busy) return
++    setBusy('auto')
++    try {
++      let result = await window.nais.invoke('custom:censorAuto', { filePath: s.basePath, pad })
++      if (result.needModel) {
++        const picked = await window.nais.invoke('custom:censorAutoPickModel', undefined)
++        if (picked.canceled) return
++        toast(
++          t('ui.customCensorAutoModelSetValue', picked.path.split(/[\\/]/).pop() ?? ''),
++          'success'
++        )
++        result = await window.nais.invoke('custom:censorAuto', { filePath: s.basePath, pad })
++      }
++      if (sessionRef.current !== s) return
++      if (result.shapes.length === 0) {
++        toast(t('ui.customCensorAutoNone'), 'info')
++        return
++      }
++      const before = snapshot()
++      if (!before) return
++      pushUndo(before)
++      for (const shape of result.shapes) await drawShape(shape)
++      setLastPick(null)
++      touch()
++      toast(t('ui.customCensorAutoDoneValue', result.shapes.length), 'success')
++    } catch (error) {
++      toast(error instanceof Error ? error.message : String(error), 'error')
++    } finally {
++      setBusy(false)
++    }
++  }
++  /** 자동칠을 봤다 — 그대로 다시 저장해 표시를 뺀다 */
++  const confirmAuto = (): void => {
++    dirty.current = true
++    void save()
++  }
++
 +  /** 방금 찍은 자리를 더 작은/큰 모양으로 바꾼다 */
 +  const resizePick = async (step: number): Promise<void> => {
 +    if (!lastPick) return
@@ -4795,6 +6141,9 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +      button: 0
 +    })
 +    moveRing(px, py, d?.kind === 'stroke' || (!d && (hover === 'paint' || hover === 'erase')))
++    // 칠하기 도구에서 Alt로 콕 찍기를 할 때 — 붓 고리가 사라지므로 십자 커서를 대신 보인다
++    e.currentTarget instanceof HTMLElement &&
++      (e.currentTarget.style.cursor = !d && hover === 'pick' ? 'crosshair' : '')
 +    if (!d || d.id !== e.pointerId) return
 +    if (d.kind === 'pan') {
 +      fitted.current = false
@@ -4861,7 +6210,15 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +      }
 +      if (!down) return
 +      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') undoOnce()
-+      else if (e.key === '[' || e.key === ']') {
++      // D = 딸깍 (한글 자판에서는 ㅇ)
++      else if (
++        !e.ctrlKey &&
++        !e.metaKey &&
++        !e.altKey &&
++        (e.code === 'KeyD' || e.key.toLowerCase() === 'd' || e.key === 'ㅇ')
++      ) {
++        if (!e.repeat) void autoPaint()
++      } else if (e.key === '[' || e.key === ']') {
 +        const next = stepBrush(brushRef.current, e.key === ']')
 +        brushRef.current = next
 +        setBrush(next)
@@ -4914,6 +6271,8 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +  ]
 +  const stepButton =
 +    'grid h-7 w-6 shrink-0 place-items-center rounded-lg transition hover:bg-white/15 disabled:pointer-events-none disabled:opacity-30'
++  // 칠 여유 칸은 숫자 옆에 px까지 보이게 버튼을 조금 좁힌다
++  const padButton = stepButton.replace('w-6', 'w-5')
 +  const status =
 +    modelPercent !== null
 +      ? t('ui.customCensorModelValue', modelPercent)
@@ -4973,9 +6332,30 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +          aria-hidden
 +          className="pointer-events-none absolute left-0 top-0 hidden rounded-full border border-white shadow-[0_0_0_1px_rgba(0,0,0,0.7)]"
 +        />
++      </div>
++
++      {/* 위쪽 가운데 — 자동칠 확인 전 표시와 찾는 중 표시 */}
++      <div className="pointer-events-none absolute left-1/2 top-3 flex -translate-x-1/2 flex-col items-center gap-1.5">
++        {autoPending && (
++          <div
++            className="pointer-events-auto flex items-center gap-2 rounded-full bg-hue-amber/90 py-1 pl-3 pr-1 text-[12px] font-medium text-black shadow-lg"
++            onPointerDown={(e) => e.stopPropagation()}
++          >
++            {t('ui.customCensorAutoPending')}
++            <button
++              type="button"
++              className="rounded-full bg-black/80 px-2.5 py-0.5 text-[12px] font-semibold text-white transition hover:bg-black"
++              title={t('ui.customCensorAutoConfirmHint')}
++              onClick={confirmAuto}
++            >
++              {t('ui.customCensorAutoConfirm')}
++            </button>
++          </div>
++        )}
 +        {busy && (
-+          <div className="pointer-events-none absolute left-1/2 top-4 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/70 px-3 py-1.5 text-[12px]">
-+            <Loader2 size={14} className="animate-spin" /> {t('ui.customCensorPicking')}
++          <div className="flex items-center gap-2 rounded-full bg-black/70 px-3 py-1.5 text-[12px]">
++            <Loader2 size={14} className="animate-spin" />{' '}
++            {t(busy === 'auto' ? 'ui.customCensorAutoBusy' : 'ui.customCensorPicking')}
 +          </div>
 +        )}
 +      </div>
@@ -4998,6 +6378,44 @@ index 0000000000000000000000000000000000000000..9117eeabc7dfc67aea31c9c79fcd254b
 +            {item.icon}
 +          </RailButton>
 +        ))}
++        {/* 딸깍 — 도구가 아니라 한 번 누르는 버튼. 아래는 칠 여유 */}
++        <RailButton
++          label={t('ui.customCensorAuto')}
++          hint={t('ui.customCensorAutoHint')}
++          disabled={!session || busy !== false}
++          onClick={() => void autoPaint()}
++        >
++          {busy === 'auto' ? (
++            <Loader2 size={22} className="animate-spin" />
++          ) : (
++            <WandSparkles size={22} />
++          )}
++        </RailButton>
++        <div className="flex items-center justify-between rounded-lg bg-black/60 text-white/90">
++          <button
++            type="button"
++            className={padButton}
++            aria-label={t('ui.customCensorPadSmaller')}
++            title={t('ui.customCensorPadHint')}
++            disabled={pad <= AUTO_PAD_MIN}
++            onClick={() => setPad(stepPad(pad, false))}
++          >
++            <Minus size={14} />
++          </button>
++          <span className="font-mono text-[11px]" title={t('ui.customCensorPadHint')}>
++            {t('ui.customCensorPadValue', pad)}
++          </span>
++          <button
++            type="button"
++            className={padButton}
++            aria-label={t('ui.customCensorPadBigger')}
++            title={t('ui.customCensorPadHint')}
++            disabled={pad >= AUTO_PAD_MAX}
++            onClick={() => setPad(stepPad(pad, true))}
++          >
++            <Plus size={14} />
++          </button>
++        </div>
 +        {/* 붓 크기·저장 상태 — 그림을 가리지 않게 칠하기 버튼 줄에 둔다 */}
 +        <span
 +          className="rounded-lg bg-black/60 py-1 text-center font-mono text-[12px] text-white/90"
@@ -7341,6 +8759,286 @@ index 7d33b2546f02e9ee5c0691b9bee12b0964b64e8e..ccccd293bbdc174c4ce831bd37de68ec
    const [dragImg, setDragImg] = useState<LibraryImage | null>(null)
    const onDragStart = (e: DragStartEvent): void => {
      setDragImg(images.find((i) => `img-${i.id}` === e.active.id) ?? null)
+diff --git a/src/renderer/src/components/mask-workspace.tsx b/src/renderer/src/components/mask-workspace.tsx
+index fcdc6dbc6e34b88a1170457f3cfa5ce860c3f7c9..1eea0dee9ad0c77711d8f917a59f3acdd1b97a36 100644
+--- a/src/renderer/src/components/mask-workspace.tsx
++++ b/src/renderer/src/components/mask-workspace.tsx
+@@ -21,7 +21,7 @@ import {
+   useState,
+   type PointerEvent as ReactPointerEvent
+ } from 'react'
+-import { rasterizeBrushOutline, type BrushShape, type Point } from '../lib/mask-geometry'
++import { createBrushOutlineStamp, type BrushShape, type Point } from '../lib/mask-geometry'
+ import { cn } from '../lib/utils'
+ import { useT } from '../lib/i18n'
+ import { Button } from './ui/button'
+@@ -93,6 +93,17 @@ export function MaskWorkspace({
+   const dataCanvas = useRef<HTMLCanvasElement | null>(null)
+   const maskCanvasRef = useRef<HTMLCanvasElement>(null)
+   const cursorCanvasRef = useRef<HTMLCanvasElement>(null)
++  const displayImageDataRef = useRef<{ width: number; height: number; image: ImageData } | null>(
++    null
++  )
++  const brushStampRef = useRef<{
++    size: number
++    shape: BrushShape
++    origin: number
++    canvas: HTMLCanvasElement
++  } | null>(null)
++  const cursorRafRef = useRef<number | null>(null)
++  const pendingCursorRef = useRef<Point | null>(null)
+   const initialMask = useRef<ImageData | null>(null)
+   const actions = useRef<MaskAction[]>([])
+   const historyIndex = useRef(0)
+@@ -112,9 +123,18 @@ export function MaskWorkspace({
+     const source = dataCanvas.current
+     const visible = maskCanvasRef.current
+     if (!source || !visible) return
+-    const sourceData = source.getContext('2d')!.getImageData(0, 0, width, height)
++    const sourceData = source
++      .getContext('2d', { willReadFrequently: true })!
++      .getImageData(0, 0, width, height)
+     const ctx = visible.getContext('2d')!
+-    const output = ctx.createImageData(width, height)
++    let cached = displayImageDataRef.current
++    if (!cached || cached.width !== width || cached.height !== height) {
++      cached = { width, height, image: ctx.createImageData(width, height) }
++      displayImageDataRef.current = cached
++    } else {
++      cached.image.data.fill(0)
++    }
++    const output = cached.image
+     const [red, green, blue] = hexToRgb(maskColor)
+     const src = sourceData.data
+     const dst = output.data
+@@ -134,14 +154,18 @@ export function MaskWorkspace({
+     ctx.putImageData(output, 0, 0)
+   }, [height, maskBorder, maskColor, maskPattern, width])
+ 
++  // 데이터 캔버스를 초기 마스크 + 확정 기록 + 진행 중인 획 순서로 다시 그린다.
++  // 평소엔 새 동작만 덧그리므로, 획 도중에 기록이 바뀌거나 초기 마스크가 늦게 도착하면
++  // 여기서 다시 맞춰야 캔버스와 기록이 어긋나지 않는다 (진행 중인 획은 기록상 맨 뒤에 붙는다)
+   const replayHistory = useCallback((): void => {
+     const canvas = dataCanvas.current
+     if (!canvas) return
+-    const ctx = canvas.getContext('2d')!
++    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+     ctx.clearRect(0, 0, width, height)
+     if (initialMask.current) ctx.putImageData(initialMask.current, 0, 0)
+     for (let i = 0; i < historyIndex.current; i++)
+       applyAction(ctx, actions.current[i], width, height)
++    if (activeStroke.current) applyAction(ctx, activeStroke.current, width, height)
+     setHistoryVersion((version) => version + 1)
+   }, [height, width])
+ 
+@@ -165,7 +189,7 @@ export function MaskWorkspace({
+       const offscreen = document.createElement('canvas')
+       offscreen.width = width
+       offscreen.height = height
+-      const offscreenContext = offscreen.getContext('2d')!
++      const offscreenContext = offscreen.getContext('2d', { willReadFrequently: true })!
+       offscreenContext.drawImage(image, 0, 0, width, height)
+       const source = offscreenContext.getImageData(0, 0, width, height)
+       const restored = offscreenContext.createImageData(width, height)
+@@ -177,17 +201,24 @@ export function MaskWorkspace({
+         restored.data[i + 3] = 255
+       }
+       initialMask.current = restored
+-      canvas.getContext('2d')!.putImageData(restored, 0, 0)
+-      setHistoryVersion((version) => version + 1)
++      // 디코딩 전에 그린 획이 지워지지 않게 초기 마스크 위에 기록을 다시 쌓는다
++      replayHistory()
+     }
+     image.src = `data:image/png;base64,${initialMaskBase64}`
+     return () => {
+       cancelled = true
+     }
+-  }, [height, imageBase64, initialMaskBase64, width])
++  }, [height, imageBase64, initialMaskBase64, replayHistory, width])
+ 
+   useEffect(() => renderDisplay(), [historyVersion, renderDisplay])
+ 
++  useEffect(
++    () => () => {
++      if (cursorRafRef.current !== null) cancelAnimationFrame(cursorRafRef.current)
++    },
++    []
++  )
++
+   useEffect(() => {
+     void Promise.all([
+       window.nais.invoke('settings:get', { key: 'inpaint_brush' }),
+@@ -207,8 +238,9 @@ export function MaskWorkspace({
+     })
+   }, [])
+ 
++  const onKeyDownRef = useRef<(event: KeyboardEvent) => void>(() => {})
+   useEffect(() => {
+-    function onKeyDown(event: KeyboardEvent): void {
++    onKeyDownRef.current = (event: KeyboardEvent): void => {
+       if (event.defaultPrevented) return
+       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)
+         return
+@@ -223,10 +255,14 @@ export function MaskWorkspace({
+       else if (event.key === ']') setAndPersistBrush(Math.min(512, brushSize + 2))
+       else if (event.key === 'Escape') onCancel()
+     }
+-    window.addEventListener('keydown', onKeyDown)
+-    return () => window.removeEventListener('keydown', onKeyDown)
+   })
+ 
++  useEffect(() => {
++    const listener = (event: KeyboardEvent): void => onKeyDownRef.current(event)
++    window.addEventListener('keydown', listener)
++    return () => window.removeEventListener('keydown', listener)
++  }, [])
++
+   function persist(key: string, value: string | number | boolean): void {
+     void window.nais.invoke('settings:set', { key, value: String(value) })
+   }
+@@ -238,7 +274,16 @@ export function MaskWorkspace({
+     actions.current = actions.current.slice(0, historyIndex.current)
+     actions.current.push(action)
+     historyIndex.current = actions.current.length
+-    replayHistory()
++    // 획 도중이면 그 획이 기록상 이 동작 뒤에 오므로 순서대로 다시 그린다
++    if (activeStroke.current) {
++      replayHistory()
++      return
++    }
++    const canvas = dataCanvas.current
++    if (canvas) {
++      applyAction(canvas.getContext('2d', { willReadFrequently: true })!, action, width, height)
++      setHistoryVersion((version) => version + 1)
++    }
+   }
+   function undo(): void {
+     if (historyIndex.current <= 0) return
+@@ -257,7 +302,14 @@ export function MaskWorkspace({
+       y: clamp(Math.floor(((event.clientY - rect.top) / rect.height) * height), 0, height - 1)
+     }
+   }
+-  function drawCursor(point: Point): void {
++  function cancelPendingCursor(): void {
++    if (cursorRafRef.current !== null) {
++      cancelAnimationFrame(cursorRafRef.current)
++      cursorRafRef.current = null
++    }
++    pendingCursorRef.current = null
++  }
++  function drawCursorNow(point: Point): void {
+     const canvas = cursorCanvasRef.current
+     if (!canvas) return
+     const ctx = canvas.getContext('2d')!
+@@ -279,11 +331,34 @@ export function MaskWorkspace({
+       ctx.setLineDash([])
+       return
+     }
+-    const raster = rasterizeBrushOutline(width, height, point, brushSize, brushShape)
+-    if (!raster) return
+-    const imageData = ctx.createImageData(raster.width, raster.height)
+-    imageData.data.set(raster.data)
+-    ctx.putImageData(imageData, raster.left, raster.top)
++    let stamp = brushStampRef.current
++    if (!stamp || stamp.size !== brushSize || stamp.shape !== brushShape) {
++      const created = createBrushOutlineStamp(brushSize, brushShape)
++      const stampCanvas = document.createElement('canvas')
++      stampCanvas.width = created.raster.width
++      stampCanvas.height = created.raster.height
++      const stampCtx = stampCanvas.getContext('2d')!
++      const imageData = stampCtx.createImageData(created.raster.width, created.raster.height)
++      imageData.data.set(created.raster.data)
++      stampCtx.putImageData(imageData, 0, 0)
++      stamp = { size: brushSize, shape: brushShape, origin: created.origin, canvas: stampCanvas }
++      brushStampRef.current = stamp
++    }
++    ctx.drawImage(stamp.canvas, point.x - stamp.origin, point.y - stamp.origin)
++  }
++  const drawCursorRef = useRef<(point: Point) => void>(() => {})
++  useEffect(() => {
++    drawCursorRef.current = drawCursorNow
++  })
++  function scheduleCursor(point: Point): void {
++    pendingCursorRef.current = point
++    if (cursorRafRef.current !== null) return
++    cursorRafRef.current = requestAnimationFrame(() => {
++      cursorRafRef.current = null
++      const next = pendingCursorRef.current
++      pendingCursorRef.current = null
++      if (next) drawCursorRef.current(next)
++    })
+   }
+   function onPointerDown(event: ReactPointerEvent<HTMLCanvasElement>): void {
+     if (beginPan(event) || event.button !== 0) return
+@@ -293,7 +368,8 @@ export function MaskWorkspace({
+     const point = sourcePoint(event)
+     if (tool === 'rectangle') {
+       activeRectangle.current = { start: point, end: point }
+-      drawCursor(point)
++      cancelPendingCursor()
++      drawCursorNow(point)
+       return
+     }
+     const action: StrokeAction = {
+@@ -304,11 +380,12 @@ export function MaskWorkspace({
+       points: [point]
+     }
+     activeStroke.current = action
+-    const ctx = dataCanvas.current?.getContext('2d')
++    const ctx = dataCanvas.current?.getContext('2d', { willReadFrequently: true })
+     if (ctx) applyStrokeSegment(ctx, action, point, point)
+     const display = maskCanvasRef.current?.getContext('2d')
+     if (display) applyStrokeSegment(display, action, point, point, maskColor)
+-    drawCursor(point)
++    cancelPendingCursor()
++    drawCursorNow(point)
+   }
+   function onPointerMove(event: ReactPointerEvent<HTMLCanvasElement>): void {
+     if (movePan(event)) return
+@@ -319,13 +396,13 @@ export function MaskWorkspace({
+         const action = activeStroke.current
+         const previous = action.points[action.points.length - 1]
+         action.points.push(point)
+-        const ctx = dataCanvas.current?.getContext('2d')
++        const ctx = dataCanvas.current?.getContext('2d', { willReadFrequently: true })
+         if (ctx) applyStrokeSegment(ctx, action, previous, point)
+         const display = maskCanvasRef.current?.getContext('2d')
+         if (display) applyStrokeSegment(display, action, previous, point, maskColor)
+       }
+     }
+-    drawCursor(point)
++    scheduleCursor(point)
+   }
+   function onPointerEnd(event: ReactPointerEvent<HTMLCanvasElement>): void {
+     endPan(event)
+@@ -341,12 +418,13 @@ export function MaskWorkspace({
+       actions.current = actions.current.slice(0, historyIndex.current)
+       actions.current.push(action)
+       historyIndex.current = actions.current.length
+-      renderDisplay()
+       setHistoryVersion((version) => version + 1)
+     }
+   }
+   function exportMask(): string {
+-    const data = dataCanvas.current!.getContext('2d')!.getImageData(0, 0, width, height).data
++    const data = dataCanvas
++      .current!.getContext('2d', { willReadFrequently: true })!
++      .getImageData(0, 0, width, height).data
+     const output = document.createElement('canvas')
+     output.width = width
+     output.height = height
+@@ -403,8 +481,10 @@ export function MaskWorkspace({
+             onPointerUp={onPointerEnd}
+             onPointerCancel={onPointerEnd}
+             onPointerLeave={(event) => {
+-              if (drawingPointer.current !== event.pointerId)
++              if (drawingPointer.current !== event.pointerId) {
++                cancelPendingCursor()
+                 cursorCanvasRef.current?.getContext('2d')?.clearRect(0, 0, width, height)
++              }
+             }}
+           />
+         </div>
 diff --git a/src/renderer/src/components/preview-pane.tsx b/src/renderer/src/components/preview-pane.tsx
 index c412b705a9a909e202585fcfd808559c9bb756c5..2910145602237b3fcab2f6d42f876d2b60fb729f 100644
 --- a/src/renderer/src/components/preview-pane.tsx
@@ -7710,7 +9408,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
    // Remember the latest frame during render (no extra effect pass per step)
    if (streaming && previewPng && previewPng !== heldFrame) setHeldFrame(previewPng)
 diff --git a/src/renderer/src/components/scene-mode.tsx b/src/renderer/src/components/scene-mode.tsx
-index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f03ee609c8 100644
+index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..c225e30e1e4ce41506c8ed677c934fee1864a28b 100644
 --- a/src/renderer/src/components/scene-mode.tsx
 +++ b/src/renderer/src/components/scene-mode.tsx
 @@ -1,8 +1,17 @@
@@ -7765,7 +9463,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
  import { RESOLUTIONS, imageUrl, thumbnailFallback } from '../lib/constants'
  import { useT } from '../lib/i18n'
  import { useGenerationStore } from '../stores/generation-store'
-@@ -45,6 +65,13 @@ import { cn } from '../lib/utils'
+@@ -45,6 +65,14 @@ import { cn } from '../lib/utils'
  import { ReserveCount } from './reserve-count'
  import { SceneCastDialog } from './scene-cast-dialog'
  import { SceneDetail } from './scene-detail'
@@ -7775,11 +9473,12 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
 +import { usePresetFolderStore } from '../stores/custom-preset-folder-store'
 +import { PresetFolderPicker } from './custom-preset-folder-picker'
 +import { TopSetButton } from './custom-top-set'
++import { AutoCensorButton } from './custom-auto-censor'
 +import { noteSceneCardClick, useSceneCardDoubleClick } from '../lib/custom-scene-double-click'
  import { SortableList, SortableRow } from './sortable-list'
  import { Button } from './ui/button'
  import {
-@@ -57,11 +84,18 @@ import {
+@@ -57,11 +85,18 @@ import {
  import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
  import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
  import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
@@ -7798,7 +9497,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
  
    useEffect(() => {
      void loadPresets()
-@@ -74,14 +108,25 @@ export function SceneMode(): React.JSX.Element {
+@@ -74,14 +109,25 @@ export function SceneMode(): React.JSX.Element {
  }
  
  /** NAIS2식 프리셋 드롭다운 — 현재 프리셋 표시 + 전환/추가/이름변경/삭제 */
@@ -7826,7 +9525,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
    const [open, setOpen] = useState(false)
    const t = useT()
  
-@@ -97,68 +142,196 @@ function PresetDropdown(): React.JSX.Element {
+@@ -97,68 +143,196 @@ function PresetDropdown(): React.JSX.Element {
      <>
        <Popover open={open} onOpenChange={setOpen}>
          <PopoverTrigger asChild>
@@ -8069,7 +9768,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
              </SortableList>
            </div>
            <div className="my-1 h-px bg-line" />
-@@ -171,8 +344,44 @@ function PresetDropdown(): React.JSX.Element {
+@@ -171,8 +345,44 @@ function PresetDropdown(): React.JSX.Element {
            >
              <Plus size={14} /> {t('ui.newPreset')}
            </button>
@@ -8114,7 +9813,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
      </>
    )
  }
-@@ -234,7 +443,7 @@ function CastSelector(): React.JSX.Element {
+@@ -234,7 +444,7 @@ function CastSelector(): React.JSX.Element {
              {t('ui.sidebarSettings')}
            </button>
            {/* 많아져도 화면을 뚫지 않게 스크롤 + 드래그 정렬 (프리셋 드롭다운과 동일 패턴) */}
@@ -8123,7 +9822,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
              <SortableList ids={casts.map((c) => c.id)} onReorder={reorderCasts}>
                {casts.map((c) => (
                  <SortableRow
-@@ -349,6 +558,7 @@ function SceneGrid(): React.JSX.Element {
+@@ -349,6 +559,7 @@ function SceneGrid(): React.JSX.Element {
    const setCardOrientation = useScenesStore((s) => s.setCardOrientation)
    const adjustReserveAll = useScenesStore((s) => s.adjustReserveAll)
    const clearReserveAll = useScenesStore((s) => s.clearReserveAll)
@@ -8131,7 +9830,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
    const reorder = useScenesStore((s) => s.reorder)
    const t = useT()
  
-@@ -364,14 +574,44 @@ function SceneGrid(): React.JSX.Element {
+@@ -364,14 +575,44 @@ function SceneGrid(): React.JSX.Element {
  
    // 드래그 재정렬 (5px 이동해야 시작 — 클릭과 구분).
    // DragOverlay 사용: 드래그 중엔 가벼운 클론이 커서를 따라가고 원본은 숨겨 프레임 저하 방지
@@ -8177,7 +9876,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
      if (!over || active.id === over.id) return
      const ids = scenes.map((s) => `scene-${s.id}`)
      const from = ids.indexOf(String(active.id))
-@@ -382,15 +622,39 @@ function SceneGrid(): React.JSX.Element {
+@@ -382,15 +623,39 @@ function SceneGrid(): React.JSX.Element {
  
    // Streaming: only the scene being generated. The card subscribes to the preview frame itself,
    // so per-step frames re-render that one card instead of the whole sortable grid
@@ -8220,7 +9919,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
      try {
        result = await window.nais.invoke('scenes:importJson', { presetId: activePresetId })
      } catch (e) {
-@@ -399,7 +663,14 @@ function SceneGrid(): React.JSX.Element {
+@@ -399,7 +664,14 @@ function SceneGrid(): React.JSX.Element {
      }
      if (result.canceled) return
      if (result.unrecognized) toast(t('ui.unrecognizedSceneJson'), 'error')
@@ -8236,7 +9935,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
        toast(t('ui.importedValueScenes', result.count), 'success')
        void useScenesStore.getState().load()
      } else toast(t('ui.noScenesToImport'), 'info')
-@@ -410,8 +681,8 @@ function SceneGrid(): React.JSX.Element {
+@@ -410,8 +682,8 @@ function SceneGrid(): React.JSX.Element {
  
    return (
      <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-line bg-surface">
@@ -8247,7 +9946,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
          <PresetDropdown />
          <CastSelector />
          <div className="mx-1 h-5 w-px bg-line" />
-@@ -422,19 +693,43 @@ function SceneGrid(): React.JSX.Element {
+@@ -422,19 +694,45 @@ function SceneGrid(): React.JSX.Element {
            tip={t('ui.exportZip')}
            onClick={() => void exportZip()}
          />
@@ -8271,6 +9970,8 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
 +          tip={t('ui.customAckAllPendingValue', pendingCount)}
 +          onClick={() => void ackAllPending()}
 +        />
++        {/* [custom] 전체 딸깍 — 검열 태그가 있는 씬의 대표 이미지를 학습한 모델로 한 번에 칠한다 */}
++        <AutoCensorButton presetId={activePresetId} />
  
          <div className="flex-1" />
  
@@ -8293,7 +9994,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
          />
          <IconBtn
            icon={<CalendarX size={16} />}
-@@ -524,18 +819,18 @@ function SceneGrid(): React.JSX.Element {
+@@ -524,18 +822,18 @@ function SceneGrid(): React.JSX.Element {
            onDragEnd={onDragEnd}
          >
            <SortableContext
@@ -8315,7 +10016,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
                  />
                ))}
                <button
-@@ -582,6 +877,8 @@ function SceneGrid(): React.JSX.Element {
+@@ -582,6 +880,8 @@ function SceneGrid(): React.JSX.Element {
            </p>
          )}
        </div>
@@ -8324,7 +10025,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
      </div>
    )
  }
-@@ -808,7 +1105,7 @@ const SceneCard = memo(function SceneCard({
+@@ -808,7 +1108,7 @@ const SceneCard = memo(function SceneCard({
    scene: Scene
    generating: boolean
  }): React.JSX.Element {
@@ -8333,7 +10034,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
    const editMode = useScenesStore((s) => s.editMode)
    const cardOrientation = useScenesStore((s) => s.cardOrientation)
    const selection = useScenesStore((s) => s.selection)
-@@ -824,6 +1121,9 @@ const SceneCard = memo(function SceneCard({
+@@ -824,6 +1124,9 @@ const SceneCard = memo(function SceneCard({
    const activeCastId = useScenesStore((s) => s.activeCastId)
    const sortable = useSortable({ id: `scene-${scene.id}` })
    const t = useT()
@@ -8343,7 +10044,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
  
    // +/- 는 현재 선택된 출연의 예약을 조작하므로 그 출연의 수만 표시 (배지가 전체 내역 담당)
    const activeCast = casts.find((c) => c.id === activeCastId) ?? null
-@@ -841,10 +1141,29 @@ const SceneCard = memo(function SceneCard({
+@@ -841,10 +1144,29 @@ const SceneCard = memo(function SceneCard({
      const name = await askText(t('ui.sceneName'), scene.name)
      if (name) void update(scene.id, { name })
    }
@@ -8373,7 +10074,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
    const removeScene = async (): Promise<void> => {
      if (
        await askConfirm(t('ui.deleteScene'), {
-@@ -863,19 +1182,23 @@ const SceneCard = memo(function SceneCard({
+@@ -863,19 +1185,23 @@ const SceneCard = memo(function SceneCard({
            ref={sortable.setNodeRef}
            {...sortable.attributes}
            {...sortable.listeners}
@@ -8404,7 +10105,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
          >
            {/* 배경 이미지 (생성 중이면 스트리밍 프리뷰) */}
            {src ? (
-@@ -939,6 +1262,13 @@ const SceneCard = memo(function SceneCard({
+@@ -939,6 +1265,13 @@ const SceneCard = memo(function SceneCard({
                )
              })()}
  
@@ -8418,7 +10119,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
            {/* 우측 상단 — 편집 모드 체크박스 / 일반 3점 메뉴 */}
            {editMode ? (
              <span
-@@ -967,6 +1297,29 @@ const SceneCard = memo(function SceneCard({
+@@ -967,6 +1300,29 @@ const SceneCard = memo(function SceneCard({
                    label={t('ui.rename')}
                    onClick={() => void renameScene()}
                  />
@@ -8448,7 +10149,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
                  <MenuItem
                    icon={<Copy size={13} />}
                    label={t('ui.duplicate')}
-@@ -1005,6 +1358,33 @@ const SceneCard = memo(function SceneCard({
+@@ -1005,6 +1361,33 @@ const SceneCard = memo(function SceneCard({
                      {scene.name}
                    </div>
                  )}
@@ -8482,7 +10183,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..bbbb611b225e58d074c291d9c175d6f0
                </div>
                {/* 예약 +/- */}
                <div
-@@ -1052,12 +1432,52 @@ const SceneCard = memo(function SceneCard({
+@@ -1052,12 +1435,52 @@ const SceneCard = memo(function SceneCard({
          <ContextMenuItem onSelect={() => void renameScene()}>
            <Pencil size={13} /> {t('ui.rename')}
          </ContextMenuItem>
@@ -9999,6 +11700,33 @@ index 900c06c586fa56f7d7d4ca4000a0b74eed13b42e..d3e714f6a512c4564c2c35a0aa17ab9b
    rows.splice(Math.min(toIdx, rows.length), 0, row)
  
    // 행 순서에서 folders/items 재구성 (소속은 직전 폴더에서 파생, 구분선이 리셋)
+diff --git a/src/renderer/src/lib/mask-geometry.ts b/src/renderer/src/lib/mask-geometry.ts
+index 44567ea14c1467dd1a0ec207dca533197ef5634b..693311b5eadd8a35f04da4f79d3c2219743a98a5 100644
+--- a/src/renderer/src/lib/mask-geometry.ts
++++ b/src/renderer/src/lib/mask-geometry.ts
+@@ -79,3 +79,22 @@ export function rasterizeBrushOutline(
+ 
+   return { data, width, height, left, top }
+ }
++
++export interface BrushOutlineStamp {
++  raster: BrushOutlineRaster
++  /** Offset from stamp top-left to the brush center in source pixels. */
++  origin: number
++}
++
++/**
++ * Pre-rasterize a translation-invariant brush outline stamp centered at `(origin, origin)`.
++ * Drawing this stamp at `(point.x - origin, point.y - origin)` for any integer source `point`
++ * matches `rasterizeBrushOutline` pixel-for-pixel once clipped to canvas bounds.
++ */
++export function createBrushOutlineStamp(size: number, shape: BrushShape): BrushOutlineStamp {
++  const radius = Math.max(1, size / 2)
++  const origin = Math.ceil(radius + 2)
++  const span = origin * 2
++  const raster = rasterizeBrushOutline(span, span, { x: origin, y: origin }, size, shape)!
++  return { raster, origin }
++}
 diff --git a/src/renderer/src/stores/custom-autogen-store.ts b/src/renderer/src/stores/custom-autogen-store.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..b48dae7cf4ff66c7c8d2e149313b46978e749445
@@ -11280,10 +13008,25 @@ index 6c7a5fc5d0b2f58ee77d84abf8a7a79e7b7cc49b..9e15c357c3ff54ea7bb63ef5202468d8
    vibeEncoding: 'ui.anlasPaidReasonVibeEncoding',
    multiVibe: 'ui.anlasPaidReasonMultiVibe',
 diff --git a/src/shared/anlas.ts b/src/shared/anlas.ts
-index 5b38c1f997fd58322277bd73df770f95c66a67b9..fa28755a42799528e81b81d3e19df4567eb4f621 100644
+index 5b38c1f997fd58322277bd73df770f95c66a67b9..3f034b79b672768e0d53ea9350267dea9d66edf4 100644
 --- a/src/shared/anlas.ts
 +++ b/src/shared/anlas.ts
-@@ -205,7 +205,7 @@ function normalizeDirectorDimensions(
+@@ -133,8 +133,12 @@ export function formatAnlasEstimate(
+ }
+ 
+ const VIBE_ENCODE_COST = 2
+-/** V5 Full Medium effort의 스텝 항 계수 (novelai.net 가격 함수: `1/1.06521739`) */
+-const MEDIUM_EFFORT_STEP_FACTOR = 1 / 1.06521739
++/**
++ * V5 Full Medium effort는 스텝 수 대신 고정식으로 계산한다 — 상수항까지 1.75로 나누고
++ * 올림하지 않는다 (novelai.net 가격 함수, 2026-11-25 번들에서 확인).
++ */
++const MEDIUM_EFFORT_STEP_TERMS = 23
++const MEDIUM_EFFORT_DIVISOR = 1.75
+ /**
+  * 캐릭터 레퍼런스 사용료 (장당·레퍼당) — 실측 기반 추정.
+  * 검증 사례: Opus·1024²·28스텝·캐릭레퍼 1 → 장당 5 차감 (생성 자체는 무료 유지).
+@@ -205,7 +209,7 @@ function normalizeDirectorDimensions(
  }
  
  /** Opus 무료 조건 중 어긋난 것 (eX). Opus가 아니면 게이지 조건은 따지지 않는다 */
@@ -11292,7 +13035,7 @@ index 5b38c1f997fd58322277bd73df770f95c66a67b9..fa28755a42799528e81b81d3e19df456
  
  /** 빈 배열이면 무료 범위 — 생성 비용과 가드 사유가 같은 조건을 쓴다 */
  export function opusFreeMisses(input: AnlasEstimateInput): OpusFreeMiss[] {
-@@ -218,6 +218,9 @@ export function opusFreeMisses(input: AnlasEstimateInput): OpusFreeMiss[] {
+@@ -218,6 +222,9 @@ export function opusFreeMisses(input: AnlasEstimateInput): OpusFreeMiss[] {
    else if (isV5 && input.opusUsageExhausted !== false) misses.push('opusUsage')
    if (px > 1048576) misses.push('resolution')
    if (steps > 28) misses.push('steps')
@@ -11302,7 +13045,21 @@ index 5b38c1f997fd58322277bd73df770f95c66a67b9..fa28755a42799528e81b81d3e19df456
    return misses
  }
  
-@@ -234,7 +237,7 @@ export function estimateAnlas(input: AnlasEstimateInput): AnlasEstimate {
+@@ -225,16 +232,18 @@ export function estimateAnlas(input: AnlasEstimateInput): AnlasEstimate {
+   const px = Math.max(input.width * input.height, 65536)
+   const strength = input.strength ?? 1
+ 
+-  // V5 Full Medium: 항상 14스텝, 스텝 항에 1/1.06521739 (웹 번들 가격 함수에서 확인)
++  // V5 Full Medium: (상수항 + 스텝항×23) / 1.75, 올림 없음. 그 외: ceil(상수항 + 스텝항×steps)
+   const medium = isMediumEffortModel(input.model ?? '')
+   const steps = effectiveSteps(input.model ?? '', input.steps)
+-  const stepFactor = medium ? MEDIUM_EFFORT_STEP_FACTOR : 1
+-  let base = Math.ceil(2.951823174884865e-6 * px + 5.753298233447344e-7 * px * steps * stepFactor)
++  let base = medium
++    ? (2.951823174884865e-6 * px + 5.753298233447344e-7 * px * MEDIUM_EFFORT_STEP_TERMS) /
++      MEDIUM_EFFORT_DIVISOR
++    : Math.ceil(2.951823174884865e-6 * px + 5.753298233447344e-7 * px * steps)
+   const isV5 = input.model?.startsWith('nai-diffusion-5-') ?? false
    if (isV5) base *= 1.5
    const perImage = Math.max(Math.ceil(base * strength), 2)
  
@@ -11311,6 +13068,25 @@ index 5b38c1f997fd58322277bd73df770f95c66a67b9..fa28755a42799528e81b81d3e19df456
    const freeEligible = opusFreeMisses(input).length === 0
  
    const generation = freeEligible ? 0 : perImage * input.batchCount
+diff --git a/src/shared/custom-censor-auto.ts b/src/shared/custom-censor-auto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7866ccb345613897b1c7518bc806b5cf1051d3b9
+--- /dev/null
++++ b/src/shared/custom-censor-auto.ts
+@@ -0,0 +1,13 @@
++/** [custom] 딸깍 검열 — 화면과 메인이 같이 쓰는 설정 값 */
++
++/** 칠 여유(px) 설정 키 — 찾은 자리를 원판 모양으로 이만큼 넓혀 칠한다 */
++export const AUTO_PAD_KEY = 'custom_censor_auto_pad'
++export const AUTO_PAD_DEFAULT = 3
++export const AUTO_PAD_MIN = 0
++export const AUTO_PAD_MAX = 20
++
++/** 칠 여유 한 칸 — 작을 때는 1씩, 크면 2씩 */
++export function stepPad(pad: number, bigger: boolean): number {
++  const step = (bigger ? pad : pad - 1) >= 6 ? 2 : 1
++  return Math.min(AUTO_PAD_MAX, Math.max(AUTO_PAD_MIN, pad + (bigger ? step : -step)))
++}
 diff --git a/src/shared/custom-fragment-negatives.ts b/src/shared/custom-fragment-negatives.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..ab17d632be05df7617161ec2d993c8a57fe03d28
@@ -11577,10 +13353,10 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540cc99e362 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..54a65171dad59a064976727e096acd7b437b6046 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
-@@ -180,6 +180,248 @@ export const EN = {
+@@ -180,6 +180,291 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -11663,7 +13439,8 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540
 +  'ui.customWatchAutoGenerateHint':
 +    'Generates one image for each scene the watch folder added or changed, using the settings currently on screen. Nothing is generated when that plus the pending queue would exceed 30.',
 +  'ui.customWatchAutoGenStartedValue': 'Watch folder: auto-generating {0} changed scene(s)',
-+  'ui.customWatchAutoGenFailedValue': '{0}: auto-generated {1}, {2} not generated (see the result file for why)',
++  'ui.customWatchAutoGenFailedValue':
++    '{0}: auto-generated {1}, {2} not generated (see the result file for why)',
 +  'ui.customWatchAutoGenSkippedValue':
 +    'Watch folder: not auto-generating — {0} changed scene(s) exceed the limit ({1}, including pending).',
 +  'ui.customClaudePanel': 'Claude window',
@@ -11703,7 +13480,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540
 +    'No default cover set folder. Choose one with Save cover set in the scene list, or put a "to" folder in the request.',
 +  'ui.customRequestBadJson': 'The request file is not valid JSON',
 +  'ui.customRequestUnknownAction':
-+    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes" or "renameScenes")',
++    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel" or "autoCensor")',
 +  'ui.customRequestNoPreset': 'The request names no preset',
 +  'ui.customRequestNoScenes': 'The request has no scene list',
 +  'ui.customRequestSceneNotFoundValue': '{0}: scene not found',
@@ -11791,6 +13568,48 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540
 +  'ui.customCensorUndo': 'Undo (Ctrl+Z)',
 +  'ui.customCensorPickSmaller': 'Smaller',
 +  'ui.customCensorPickBigger': 'Bigger',
++  'ui.customAutoCensorBadModelValue': 'This model cannot be used for auto censor (output {0})',
++  'ui.customAutoCensorNoModelFileValue': 'Model file (.onnx) not found: {0}',
++  'ui.customAutoCensorNoModel': 'Choose the auto censor model file (.onnx) first',
++  'ui.customAutoCensorBusy': 'Auto censor is already running',
++  'ui.customAutoCensorPickModel': 'Choose the auto censor model file',
++  'ui.customCensorAuto': 'Auto',
++  'ui.customCensorAutoHint': 'Auto — paint everything the trained model finds (D)',
++  'ui.customCensorAutoBusy': 'Finding…',
++  'ui.customCensorAutoDoneValue': 'Painted {0}',
++  'ui.customCensorAutoNone': 'Nothing found',
++  'ui.customCensorPadValue': '+{0}px',
++  'ui.customCensorPadHint': 'Auto paint padding — widens each found area by this many pixels',
++  'ui.customCensorPadSmaller': 'Less padding',
++  'ui.customCensorPadBigger': 'More padding',
++  'ui.customCensorAutoPending': 'Auto-painted · not checked',
++  'ui.customCensorAutoConfirm': 'Checked',
++  'ui.customCensorAutoConfirmHint':
++    'Press after checking the auto paint — only checked pictures are used to train the censor model',
++  'ui.customCensorAutoModelSetValue': 'Auto censor model: {0}',
++  'ui.customAutoCensorTip':
++    'Auto censor all — paint every scene with a censor tag (right-click: settings)',
++  'ui.customAutoCensorConfirmTitleValue': "'{0}' — auto censor all",
++  'ui.customAutoCensorConfirmMessageValue':
++    "Scenes to paint (tagged): {0}\nScenes only checked for suspects (no tag): {1}\nScenes skipped (already painted): {2}\nTarget tags: {3}\n\nPainted pictures stay marked 'Auto-painted · not checked'. Review them in the censor view and fix them or press Checked.",
++  'ui.customAutoCensorRun': 'Auto censor',
++  'ui.customAutoCensorNothing': 'No scenes to auto censor',
++  'ui.customAutoCensorProgressValue': 'Auto censor {0}/{1}',
++  'ui.customAutoCensorDoneValue':
++    'Auto censor done — painted {0} · already censored {1} · nothing found {2} · suspects {3} · failed {4}',
++  'ui.customAutoCensorCanceledValue':
++    'Auto censor stopped — painted {0} · already censored {1} · nothing found {2} · suspects {3} · failed {4}',
++  'ui.customAutoCensorResultTitle': 'Auto censor result',
++  'ui.customAutoCensorSuspectsValue': 'Suspects (no tag, not painted): {0}',
++  'ui.customAutoCensorNoneValue': 'Nothing found: {0}',
++  'ui.customAutoCensorFailedValue': 'Failed: {0}',
++  'ui.customAutoCensorStop': 'Stop auto censor',
++  'ui.customAutoCensorModelValue': 'Model: {0}',
++  'ui.customAutoCensorNoModelSet': 'Model: not chosen yet',
++  'ui.customAutoCensorChangeModel': 'Change model file',
++  'ui.customAutoCensorTagsValue': 'Target tags: {0}',
++  'ui.customAutoCensorChangeTags': 'Change target tags',
++  'ui.customAutoCensorTagsPrompt': 'Target tags (comma-separated)',
 +  'ui.customCensorPicking': 'Finding the shape…',
 +  'ui.customCensorPickNone': 'No shape found there. Try clicking slightly to the side.',
 +  'ui.customCensorSaving': 'Saving…',
@@ -11829,7 +13648,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +561,7 @@ export const EN = {
+@@ -319,6 +604,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -11838,10 +13657,10 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..0103d5041b1d8c0f7d46a991593df540
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f74affdda0 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..3f3ef9d5d17d2e441008fa5c21053b2e3c5e4417 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
-@@ -178,6 +178,244 @@ export const KO = {
+@@ -178,6 +178,285 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -11922,7 +13741,8 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f7
 +  'ui.customWatchAutoGenerateHint':
 +    '감시 폴더가 추가하거나 바꾼 씬을 지금 화면의 설정으로 1장씩 생성합니다. 대기 중인 생성과 합쳐 30장을 넘으면 생성하지 않습니다.',
 +  'ui.customWatchAutoGenStartedValue': '감시 폴더: 바뀐 씬 {0}장 자동 생성 시작',
-+  'ui.customWatchAutoGenFailedValue': '{0}: 자동 생성 {1}장 뽑힘 · {2}장 못 뽑음 (이유는 결과 파일에)',
++  'ui.customWatchAutoGenFailedValue':
++    '{0}: 자동 생성 {1}장 뽑힘 · {2}장 못 뽑음 (이유는 결과 파일에)',
 +  'ui.customWatchAutoGenSkippedValue':
 +    '감시 폴더: 자동 생성하지 않음 — 바뀐 씬 {0}장이 한도({1}장, 대기 중 포함)를 넘습니다.',
 +  'ui.customClaudePanel': 'Claude 창',
@@ -11961,7 +13781,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f7
 +    '대표 세트 기본 폴더가 정해져 있지 않습니다. 씬 목록의 대표 세트 받기로 먼저 고르거나 요청에 "to" 폴더를 적어 주세요.',
 +  'ui.customRequestBadJson': '요청 파일을 읽을 수 없습니다 (JSON 형식이 아님)',
 +  'ui.customRequestUnknownAction':
-+    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes" 중 하나)',
++    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor" 중 하나)',
 +  'ui.customRequestNoPreset': '요청에 프리셋 이름이 없습니다',
 +  'ui.customRequestNoScenes': '요청에 씬 목록이 없습니다',
 +  'ui.customRequestSceneNotFoundValue': '{0}: 씬을 찾을 수 없습니다',
@@ -12048,6 +13868,46 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f7
 +  'ui.customCensorUndo': '되돌리기 (Ctrl+Z)',
 +  'ui.customCensorPickSmaller': '더 작게',
 +  'ui.customCensorPickBigger': '더 크게',
++  'ui.customAutoCensorBadModelValue': '딸깍에 쓸 수 없는 모델입니다 (출력 {0})',
++  'ui.customAutoCensorNoModelFileValue': '모델 파일(.onnx)을 찾을 수 없습니다: {0}',
++  'ui.customAutoCensorNoModel': '딸깍 모델 파일(.onnx)을 먼저 골라 주세요',
++  'ui.customAutoCensorBusy': '전체 딸깍이 이미 돌고 있습니다',
++  'ui.customAutoCensorPickModel': '딸깍 모델 파일 고르기',
++  'ui.customCensorAuto': '딸깍',
++  'ui.customCensorAutoHint': '딸깍 — 학습한 모델이 찾은 자리를 한 번에 칠합니다 (D)',
++  'ui.customCensorAutoBusy': '찾는 중…',
++  'ui.customCensorAutoDoneValue': '{0}곳 칠함',
++  'ui.customCensorAutoNone': '찾은 곳이 없습니다',
++  'ui.customCensorPadValue': '+{0}px',
++  'ui.customCensorPadHint': '딸깍 칠 여유 — 찾은 자리를 이만큼(px) 넓혀 칠합니다',
++  'ui.customCensorPadSmaller': '칠 여유 줄이기',
++  'ui.customCensorPadBigger': '칠 여유 늘리기',
++  'ui.customCensorAutoPending': '자동칠 · 확인 전',
++  'ui.customCensorAutoConfirm': '확인',
++  'ui.customCensorAutoConfirmHint': '자동칠을 봤으면 누르세요 — 확인한 그림만 검열 학습에 쓰입니다',
++  'ui.customCensorAutoModelSetValue': '딸깍 모델: {0}',
++  'ui.customAutoCensorTip': '전체 딸깍 — 검열 태그가 있는 씬을 한 번에 칠합니다 (우클릭: 설정)',
++  'ui.customAutoCensorConfirmTitleValue': "'{0}' — 전체 딸깍",
++  'ui.customAutoCensorConfirmMessageValue':
++    "칠할 씬 (태그 있음): {0}개\n의심만 볼 씬 (태그 없음): {1}개\n건너뛸 씬 (이미 칠함): {2}개\n대상 태그: {3}\n\n칠한 그림은 '자동칠 · 확인 전'으로 남습니다. 검열 화면에서 보고 고치거나 확인을 누르세요.",
++  'ui.customAutoCensorRun': '딸깍',
++  'ui.customAutoCensorNothing': '딸깍할 씬이 없습니다',
++  'ui.customAutoCensorProgressValue': '딸깍 {0}/{1}',
++  'ui.customAutoCensorDoneValue':
++    '딸깍 끝 — 칠함 {0} · 이미 검열 {1} · 찾은 곳 없음 {2} · 의심 {3} · 실패 {4}',
++  'ui.customAutoCensorCanceledValue':
++    '딸깍 멈춤 — 칠함 {0} · 이미 검열 {1} · 찾은 곳 없음 {2} · 의심 {3} · 실패 {4}',
++  'ui.customAutoCensorResultTitle': '딸깍 결과',
++  'ui.customAutoCensorSuspectsValue': '의심 (태그 없음, 칠하지 않음): {0}',
++  'ui.customAutoCensorNoneValue': '찾은 곳 없음: {0}',
++  'ui.customAutoCensorFailedValue': '실패: {0}',
++  'ui.customAutoCensorStop': '딸깍 멈추기',
++  'ui.customAutoCensorModelValue': '모델: {0}',
++  'ui.customAutoCensorNoModelSet': '모델: 아직 고르지 않음',
++  'ui.customAutoCensorChangeModel': '모델 파일 바꾸기',
++  'ui.customAutoCensorTagsValue': '대상 태그: {0}',
++  'ui.customAutoCensorChangeTags': '대상 태그 바꾸기',
++  'ui.customAutoCensorTagsPrompt': '대상 태그 (쉼표로 여러 개)',
 +  'ui.customCensorPicking': '모양 따는 중…',
 +  'ui.customCensorPickNone': '그 자리에서 모양을 찾지 못했습니다. 조금 옆을 눌러 보세요.',
 +  'ui.customCensorSaving': '저장 중…',
@@ -12086,7 +13946,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f7
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +551,7 @@ export const KO = {
+@@ -313,6 +592,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -12095,10 +13955,10 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..f9bfada42189b972eae69ac1ce8da0f7
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..d81f7c556d72a598cec2ecd9258be09fcb5cffe0 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..45cb92226b6bf7e276e0c5991106affeea2a97cf 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
-@@ -176,6 +176,233 @@ export const ZH_CN = {
+@@ -176,6 +176,273 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -12216,7 +14076,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..d81f7c556d72a598cec2ecd9258be09f
 +    '尚未设置封面集默认文件夹。请先在场景列表中用“保存封面集”选择，或在请求中填写 "to" 文件夹。',
 +  'ui.customRequestBadJson': '请求文件不是有效的 JSON',
 +  'ui.customRequestUnknownAction':
-+    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes" 或 "renameScenes"）',
++    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes"、"renameScenes"、"censorModel" 或 "autoCensor"）',
 +  'ui.customRequestNoPreset': '请求中没有预设名称',
 +  'ui.customRequestNoScenes': '请求中没有场景列表',
 +  'ui.customRequestSceneNotFoundValue': '{0}：找不到场景',
@@ -12295,6 +14155,46 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..d81f7c556d72a598cec2ecd9258be09f
 +  'ui.customCensorUndo': '撤销 (Ctrl+Z)',
 +  'ui.customCensorPickSmaller': '更小',
 +  'ui.customCensorPickBigger': '更大',
++  'ui.customAutoCensorBadModelValue': '此模型不能用于一键打码（输出 {0}）',
++  'ui.customAutoCensorNoModelFileValue': '找不到模型文件 (.onnx)：{0}',
++  'ui.customAutoCensorNoModel': '请先选择一键打码模型文件 (.onnx)',
++  'ui.customAutoCensorBusy': '全部一键打码已在运行',
++  'ui.customAutoCensorPickModel': '选择一键打码模型文件',
++  'ui.customCensorAuto': '一键',
++  'ui.customCensorAutoHint': '一键 — 把训练好的模型找到的位置一次涂白 (D)',
++  'ui.customCensorAutoBusy': '正在查找…',
++  'ui.customCensorAutoDoneValue': '已涂 {0} 处',
++  'ui.customCensorAutoNone': '没有找到',
++  'ui.customCensorPadValue': '+{0}px',
++  'ui.customCensorPadHint': '一键涂色余量 — 把找到的位置向外扩这么多像素',
++  'ui.customCensorPadSmaller': '减少余量',
++  'ui.customCensorPadBigger': '增加余量',
++  'ui.customCensorAutoPending': '自动涂色 · 未确认',
++  'ui.customCensorAutoConfirm': '确认',
++  'ui.customCensorAutoConfirmHint': '看过自动涂色后请按下 — 只有确认过的图片会用于打码训练',
++  'ui.customCensorAutoModelSetValue': '一键打码模型：{0}',
++  'ui.customAutoCensorTip': '全部一键 — 把带打码标签的场景一次涂白（右键：设置）',
++  'ui.customAutoCensorConfirmTitleValue': '“{0}” — 全部一键打码',
++  'ui.customAutoCensorConfirmMessageValue':
++    '要涂色的场景（有标签）：{0} 个\n只检查可疑的场景（无标签）：{1} 个\n跳过的场景（已涂色）：{2} 个\n目标标签：{3}\n\n涂色的图片会标记为“自动涂色 · 未确认”。请在打码画面中查看并修改，或按确认。',
++  'ui.customAutoCensorRun': '一键打码',
++  'ui.customAutoCensorNothing': '没有可一键打码的场景',
++  'ui.customAutoCensorProgressValue': '一键打码 {0}/{1}',
++  'ui.customAutoCensorDoneValue':
++    '一键打码完成 — 已涂 {0} · 已打码 {1} · 未找到 {2} · 可疑 {3} · 失败 {4}',
++  'ui.customAutoCensorCanceledValue':
++    '一键打码已停止 — 已涂 {0} · 已打码 {1} · 未找到 {2} · 可疑 {3} · 失败 {4}',
++  'ui.customAutoCensorResultTitle': '一键打码结果',
++  'ui.customAutoCensorSuspectsValue': '可疑（无标签，未涂色）：{0}',
++  'ui.customAutoCensorNoneValue': '未找到：{0}',
++  'ui.customAutoCensorFailedValue': '失败：{0}',
++  'ui.customAutoCensorStop': '停止一键打码',
++  'ui.customAutoCensorModelValue': '模型：{0}',
++  'ui.customAutoCensorNoModelSet': '模型：尚未选择',
++  'ui.customAutoCensorChangeModel': '更换模型文件',
++  'ui.customAutoCensorTagsValue': '目标标签：{0}',
++  'ui.customAutoCensorChangeTags': '更改目标标签',
++  'ui.customAutoCensorTagsPrompt': '目标标签（用逗号分隔）',
 +  'ui.customCensorPicking': '正在取形…',
 +  'ui.customCensorPickNone': '在那里没有找到形状。请稍微点旁边一点。',
 +  'ui.customCensorSaving': '保存中…',
@@ -12332,7 +14232,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..d81f7c556d72a598cec2ecd9258be09f
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +537,7 @@ export const ZH_CN = {
+@@ -310,6 +577,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -12341,7 +14241,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..d81f7c556d72a598cec2ecd9258be09f
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9fc804009 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..42550af03e90a8ac67b7743d7f1f89482fa220d6 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -135,12 +135,45 @@ export interface QueueItem {
@@ -12440,7 +14340,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +564,175 @@ export interface RecoverableBackup {
+@@ -502,7 +564,258 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -12532,6 +14432,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
 +  height: number
 +  /** 전에 칠해 둔 자리 (한 채널 PNG, base64). 없으면 null */
 +  maskBase64: string | null
++  /** 전체 딸깍이 칠하고 아직 사람이 확인하지 않은 그림 */
++  auto: boolean
 +}
 +
 +/** [custom] 칠한 그림을 저장한 결과 */
@@ -12549,6 +14451,69 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
 +  shapes: { x: number; y: number; width: number; height: number; png: string }[]
 +  /** 처음 칠할 후보의 번호 */
 +  pick: number
++}
++
++/** [custom] 한 장 딸깍 — 칠할 모양들 (콕 찍기와 같은 꼴) */
++export interface CensorAutoResult {
++  /** 모델 파일이 없거나 못 찾음 — 화면이 파일을 고르게 한다 */
++  needModel?: boolean
++  shapes: CensorPickResult['shapes']
++  /** 찾은 부위와 확신도 (확신도 순) */
++  found: { part: string; conf: number }[]
++  /** 이미 흰 자리라 건너뛴 감지 수 */
++  whiteSkipped: number
++}
++
++/** [custom] 전체 딸깍 전에 보여 줄 수 (DB만 보고 센다) */
++export interface AutoCensorPlan {
++  preset: string
++  total: number
++  /** 대상 태그가 있는 씬 — 칠한다 */
++  tagged: number
++  /** 태그가 없는 씬 — 칠하지 않고 의심만 본다 */
++  untagged: number
++  /** 이미 칠한 씬 — 건너뛴다 */
++  already: number
++  /** 대표 이미지가 없는 씬 */
++  noImage: number
++  /** 대상 태그 (쉼표로 나눔) */
++  tags: string
++  /** 모델 파일 경로 (없으면 '') */
++  model: string
++}
++
++/** [custom] 전체 딸깍 진행 */
++export interface AutoCensorProgress {
++  presetId: number
++  preset: string
++  done: number
++  total: number
++  /** 지금 보는 씬 이름 */
++  scene: string
++  /** 끝남 (다 했거나 멈췄거나 실패) */
++  finished?: boolean
++}
++
++/** [custom] 전체 딸깍 결과 */
++export interface AutoCensorSummary {
++  presetId: number
++  preset: string
++  tags: string
++  total: number
++  /** 칠해서 '확인 전 자동칠'로 저장한 씬 */
++  painted: string[]
++  /** 이미 칠해 있어 건너뛴 씬 */
++  already: number
++  /** 태그는 있는데 찾은 곳이 없는 씬 */
++  none: string[]
++  /** 태그가 없어 의심만 본 씬 수 */
++  untagged: number
++  /** 태그가 없는데 칠할 부위가 보이는 씬 (칠하지 않음) */
++  suspects: { scene: string; part: string; conf: number }[]
++  failed: { scene: string; reason: string }[]
++  noImage: number
++  /** 중간에 멈춤 */
++  canceled: boolean
 +}
 +
 +/** [custom] 감시 폴더의 요청 파일(*.request.json) 하나를 처리한 결과 */
@@ -12579,6 +14544,10 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
 +    scenes: { from: string; to: string }[]
 +    moved: number
 +  }
++  /** `"action": "censorModel"` 요청으로 바꾼 딸깍 모델 파일 */
++  censorModel?: string
++  /** `"action": "autoCensor"` 요청으로 돌린 전체 딸깍 결과 */
++  autoCensor?: AutoCensorSummary
 +  /** `"action": "fragments"` 요청의 결과 — 조각 내용 자체는 결과 파일의 fragmentItems에만 담는다 */
 +  fragments?: FragmentRequestOutcome
 +}
@@ -12613,10 +14582,24 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
 +  'custom:presetFolderRename': { req: { from: string; to: string }; res: void }
 +  /** [custom] 바탕 그림의 픽셀을 읽을 수 있게 data: 주소로 (색 맞춤 붓) */
 +  'custom:censorBase': { req: { filePath: string }; res: { dataUrl: string } }
++  /** [custom] 한 장 딸깍 — 원본에서 칠할 모양을 찾는다 */
++  'custom:censorAuto': { req: { filePath: string; pad?: number }; res: CensorAutoResult }
++  /** [custom] 딸깍 모델 파일 고르기 (.onnx) — 고르지 않으면 canceled */
++  'custom:censorAutoPickModel': { req: void; res: { path: string; canceled?: boolean } }
++  /** [custom] 딸깍 설정 읽기 */
++  'custom:censorAutoConfig': { req: void; res: { model: string; tags: string; running: boolean } }
++  /** [custom] 전체 딸깍 대상 태그 바꾸기 (쉼표로 여러 개) — 정리한 값을 돌려준다 */
++  'custom:censorAutoSetTags': { req: { tags: string }; res: { tags: string } }
++  /** [custom] 전체 딸깍 전에 셀 수 */
++  'custom:censorAutoPlan': { req: { presetId: number }; res: AutoCensorPlan }
++  /** [custom] 전체 딸깍 — 프리셋의 대표 이미지들을 칠한다 (진행은 custom:censorAutoProgress) */
++  'custom:censorAutoRun': { req: { presetId: number }; res: AutoCensorSummary }
++  /** [custom] 전체 딸깍 멈추기 */
++  'custom:censorAutoCancel': { req: void; res: { running: boolean } }
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +858,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +941,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -12641,7 +14624,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +915,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +998,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -12651,7 +14634,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -797,6 +1046,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1129,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -12661,7 +14644,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1083,70 @@ export interface IpcInvokeMap {
+@@ -831,14 +1166,70 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -12734,7 +14717,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1251,13 @@ export interface IpcEventMap {
+@@ -943,6 +1334,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -12748,7 +14731,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1274,12 @@ export interface IpcEventMap {
+@@ -959,6 +1357,14 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -12756,13 +14739,15 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..b017dd20c4eb1c3dae29c53abc11ffb9
 +  'custom:watchImported': WatchFolderEvent
 +  /** [custom] 모양 따기 모델을 받는 정도 (0~100, 100 = 준비됨) */
 +  'custom:censorModel': { percent: number }
++  /** [custom] 전체 딸깍 진행 (요청 파일로 돌릴 때도 온다) */
++  'custom:censorAutoProgress': AutoCensorProgress
 +  /** [custom] 감시 폴더가 요청 파일 하나를 처리함 (대표 세트 받기 등) */
 +  'custom:watchRequestDone': WatchRequestEvent
    /** 단축키로 앱 화면 배율이 바뀜 */
    'window:zoomChanged': { factor: number }
    /** 바이브 인코딩 완료 — 카드의 인코딩 표시 갱신용 */
 diff --git a/tests/anlas.test.ts b/tests/anlas.test.ts
-index eb8976756a23f100620dc038d44d8494d6acc4a8..3b6b054b866ecfc33590a4eacee4af1a8b049b80 100644
+index eb8976756a23f100620dc038d44d8494d6acc4a8..ca70f01d56740bcea840031d84f8f78cdf3fd41b 100644
 --- a/tests/anlas.test.ts
 +++ b/tests/anlas.test.ts
 @@ -4,6 +4,7 @@ import {
@@ -12773,7 +14758,41 @@ index eb8976756a23f100620dc038d44d8494d6acc4a8..3b6b054b866ecfc33590a4eacee4af1a
    formatAnlasEstimate,
    formatOpusUsageRefill,
    isOpusUsageDepleted,
-@@ -277,4 +278,23 @@ describe('Anlas 추정 (NAI 웹 공식 이식)', () => {
+@@ -102,18 +103,31 @@ describe('Anlas 추정 (NAI 웹 공식 이식)', () => {
+     expect(r.perImage).toBe(30)
+   })
+ 
+-  it('V5 Full Medium은 14스텝 고정·스텝 항 1/1.06521739 (832×1216: Medium 17, High 23스텝 26)', () => {
++  it('V5 Full Medium은 웹 가격식 (상수항 + 스텝항×23) / 1.75를 올림 없이 쓴다 (832×1216: Medium 15, High 23스텝 26)', () => {
+     const medium = estimateAnlas({
+       ...base,
+       model: 'nai-diffusion-5-full-medium',
+       steps: 28,
+       isOpus: false
+     })
+-    expect(medium.perImage).toBe(17)
++    expect(medium.perImage).toBe(15)
+     const high = estimateAnlas({ ...base, model: 'nai-diffusion-5-full', steps: 23, isOpus: false })
+     expect(high.perImage).toBe(26)
+   })
+ 
++  it('V5 Full Medium 1024×1024는 장당 15 (14.55를 마지막에만 올림)', () => {
++    const r = estimateAnlas({
++      ...base,
++      model: 'nai-diffusion-5-full-medium',
++      width: 1024,
++      height: 1024,
++      batchCount: 2,
++      isOpus: false
++    })
++    expect(r.perImage).toBe(15)
++    expect(r.generation).toBe(30)
++  })
++
+   it('V5 Full Medium은 High 스텝이 28을 넘어도 Opus 게이지로 생성된다', () => {
+     const r = estimateAnlas({
+       ...base,
+@@ -277,4 +291,23 @@ describe('Anlas 추정 (NAI 웹 공식 이식)', () => {
    it('V5 Curated 업스케일러는 고정 1 Anlas', () => {
      expect(UPSCALE_ANLAS_COST).toBe(1)
    })
@@ -12932,6 +14951,492 @@ index 0000000000000000000000000000000000000000..3f8fda4abc220378824a272deb0eeb89
 +    await act(async () => root.render(h(AutoGenToggle)))
 +    await act(async () => useAutoGenStore.getState().sync(true))
 +    expect(button()!.getAttribute('aria-pressed')).toBe('true')
++  })
++})
+diff --git a/tests/custom-censor-auto-core.test.ts b/tests/custom-censor-auto-core.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e22db5cb116d06cd11bae43074c8c7362651932
+--- /dev/null
++++ b/tests/custom-censor-auto-core.test.ts
+@@ -0,0 +1,201 @@
++import { describe, expect, it } from 'vitest'
++import {
++  AUTO_CHANNELS,
++  AUTO_CLASSES,
++  decodeAuto,
++  decodeDetections,
++  detectionMask,
++  dilate,
++  hasTag,
++  letterboxInput,
++  letterboxOf,
++  mostlyWhite,
++  parseTags,
++  positivePrompt,
++  pyRound,
++  unionAlpha,
++  type Detection,
++  type MaskRegion
++} from '../src/main/custom/censor-auto-core'
++import { AUTO_PAD_MAX, AUTO_PAD_MIN, stepPad } from '../src/shared/custom-censor-auto'
++
++// [custom] 딸깍 검열: 모델 입력 만들기와 출력 풀기 (ultralytics와 같은 순서), 걸러내기, 태그
++
++describe('custom: auto censor letterbox', () => {
++  it('rounds half to even like Python', () => {
++    expect([0.5, 1.5, 2.5, 2.4, 2.6, 3.5].map(pyRound)).toEqual([0, 2, 2, 2, 3, 4])
++  })
++
++  it('scales the long side to 1280 and centres the short side', () => {
++    expect(letterboxOf(1024, 1024)).toEqual({ r: 1.25, nw: 1280, nh: 1280, left: 0, top: 0 })
++    const tall = letterboxOf(832, 1216)
++    expect(tall).toMatchObject({ nw: 876, nh: 1280, left: 202, top: 0 })
++    expect(letterboxOf(1216, 832)).toMatchObject({ nw: 1280, nh: 876, left: 0, top: 202 })
++  })
++
++  it('copies pixels unchanged at the same size and fills the margin with 114', () => {
++    // 2×1 그림을 4×4 칸에 — 키우지 않고 가운데에 놓는 꼴
++    const rgb = Uint8Array.from([10, 20, 30, 200, 210, 220])
++    const input = letterboxInput(rgb, 2, 1, { r: 1, nw: 2, nh: 1, left: 1, top: 1 }, 4)
++    const at = (c: number, x: number, y: number): number =>
++      Math.round(input[c * 16 + y * 4 + x] * 255)
++    expect([at(0, 1, 1), at(1, 1, 1), at(2, 1, 1)]).toEqual([10, 20, 30])
++    expect([at(0, 2, 1), at(1, 2, 1), at(2, 2, 1)]).toEqual([200, 210, 220])
++    expect([at(0, 0, 0), at(1, 3, 3), at(2, 0, 2)]).toEqual([114, 114, 114])
++  })
++
++  it('upscales with centred bilinear samples like cv2', () => {
++    // 2픽셀 → 4픽셀: 샘플 자리 -0.25(→0), 0.25, 0.75, 1.25(→끝)
++    const rgb = Uint8Array.from([0, 0, 0, 100, 100, 100])
++    const input = letterboxInput(rgb, 2, 1, { r: 2, nw: 4, nh: 2, left: 0, top: 0 }, 4)
++    const row = [0, 1, 2, 3].map((x) => Math.round(input[x] * 255))
++    expect(row).toEqual([0, 25, 75, 100])
++  })
++})
++
++/** 앵커 n개짜리 가짜 출력 — 앵커마다 (cx, cy, w, h, 클래스, 점수, 계수) */
++function fakeOutput(
++  anchors: { cx: number; cy: number; w: number; h: number; cls: number; score: number }[]
++): Float32Array {
++  const n = anchors.length
++  const out = new Float32Array(AUTO_CHANNELS * n)
++  anchors.forEach((a, i) => {
++    out[i] = a.cx
++    out[n + i] = a.cy
++    out[2 * n + i] = a.w
++    out[3 * n + i] = a.h
++    out[(4 + a.cls) * n + i] = a.score
++    out[(4 + AUTO_CLASSES.length) * n + i] = 1 // 첫 번째 계수만 1
++  })
++  return out
++}
++
++describe('custom: auto censor decode', () => {
++  const box = letterboxOf(1024, 1024) // r = 1.25, 여백 없음
++
++  it('keeps boxes over the threshold, suppresses overlaps of the same class only, and maps to picture pixels', () => {
++    const out = fakeOutput([
++      { cx: 500, cy: 500, w: 100, h: 100, cls: 1, score: 0.9 },
++      { cx: 505, cy: 505, w: 100, h: 100, cls: 1, score: 0.5 }, // 같은 클래스·많이 겹침 → 빠짐
++      { cx: 505, cy: 505, w: 100, h: 100, cls: 2, score: 0.4 }, // 다른 클래스 → 남음
++      { cx: 100, cy: 100, w: 50, h: 50, cls: 3, score: 0.1 }, // 기준 아래 → 빠짐
++      { cx: 1270, cy: 10, w: 40, h: 40, cls: 6, score: 0.3 } // 그림 밖으로 나간 상자 → 잘림
++    ])
++    const dets = decodeDetections(out, 5, box, 1024, 1024)
++    expect(dets.map((d) => [d.cls, d.conf])).toEqual([
++      [1, expect.closeTo(0.9, 5)],
++      [2, expect.closeTo(0.4, 5)],
++      [6, expect.closeTo(0.3, 5)]
++    ])
++    expect(dets[0].box).toEqual([360, 360, 440, 440])
++    expect(dets[2].box[2]).toBe(1024)
++    expect(dets[2].box[1]).toBe(0)
++  })
++
++  it('paints only where the mask logit is positive and inside the box', () => {
++    // 프로토 4×4, 그림 8×8: 왼쪽 절반이 양수
++    const proto = new Float32Array(32 * 16)
++    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) proto[y * 4 + x] = x < 2 ? 1 : -1
++    const coef = new Float32Array(32)
++    coef[0] = 1
++    const det: Detection = { cls: 1, conf: 0.9, box: [1, 2, 6.5, 5], coef }
++    const mask = detectionMask(det, proto, 4, 4, 8, 8)!
++    expect(mask).toMatchObject({ x: 1, y: 2, width: 6, height: 3 })
++    const row = Array.from(mask.data.subarray(0, 6))
++    // 그림 x 1~3은 양수 쪽, 4부터 음수 쪽 (가운데에서 0을 지남)
++    expect(row).toEqual([1, 1, 1, 0, 0, 0])
++    expect(detectionMask({ ...det, coef: new Float32Array(32) }, proto, 4, 4, 8, 8)).toBeNull()
++  })
++
++  it('drops detections that sit on an existing white bar, and keeps only the parts to paint', () => {
++    // 8×8 그림 — 왼쪽 위 4×4는 흰색, 나머지는 살색
++    const rgb = new Uint8Array(8 * 8 * 3)
++    for (let y = 0; y < 8; y++)
++      for (let x = 0; x < 8; x++)
++        rgb.set(x < 4 && y < 4 ? [250, 248, 247] : [230, 180, 160], (y * 8 + x) * 3)
++    const white: MaskRegion = { x: 0, y: 0, width: 4, height: 4, data: new Uint8Array(16).fill(1) }
++    const skin: MaskRegion = { x: 4, y: 4, width: 4, height: 4, data: new Uint8Array(16).fill(1) }
++    expect(mostlyWhite(white, rgb, 8)).toBe(true)
++    expect(mostlyWhite(skin, rgb, 8)).toBe(false)
++
++    // 프로토 전체 양수 — 상자 안 전부가 마스크
++    const proto = new Float32Array(32 * 16).fill(0)
++    proto.fill(1, 0, 16)
++    const out = fakeOutput([
++      { cx: 2.5, cy: 2.5, w: 5, h: 5, cls: 1, score: 0.9 }, // 흰 막대 위
++      { cx: 7.5, cy: 7.5, w: 5, h: 5, cls: 2, score: 0.8 }, // 살색
++      { cx: 7.5, cy: 2.5, w: 5, h: 5, cls: 0, score: 0.7 } // 유두 — 칠하지 않는 부위
++    ])
++    const result = decodeAuto(out, 3, proto, 4, 4, letterboxOf(8, 8, 10), rgb, 8, 8)
++    expect(result.whiteSkipped).toBe(1)
++    expect(result.found.map((f) => f.cls)).toEqual([2])
++  })
++
++  it('grows a region by a disk and stays inside the picture', () => {
++    const one: MaskRegion = { x: 5, y: 5, width: 1, height: 1, data: Uint8Array.of(1) }
++    const grown = dilate(one, 2, 8, 8)
++    expect(grown).toMatchObject({ x: 3, y: 3, width: 5, height: 5 })
++    const alpha = unionAlpha([grown], 8, 8)
++    const painted = (x: number, y: number): boolean => alpha[y * 8 + x] === 255
++    expect(painted(5, 3) && painted(3, 5) && painted(7, 5)).toBe(true)
++    expect(painted(3, 3)).toBe(false) // 원판 바깥 모서리
++    expect(dilate(one, 0, 8, 8)).toBe(one)
++  })
++})
++
++describe('custom: auto censor tags', () => {
++  it('reads a comma list and falls back to censored', () => {
++    expect(parseTags('')).toEqual(['censored'])
++    expect(parseTags(null)).toEqual(['censored'])
++    expect(parseTags(' Censored , bar censor,censored ')).toEqual(['censored', 'bar censor'])
++  })
++
++  it('matches whole words only', () => {
++    const tags = ['censored']
++    expect(hasTag('1girl, penis censored, nude', tags)).toBe(true)
++    expect(hasTag('1.2::censored::, 1girl', tags)).toBe(true)
++    expect(hasTag('CENSORED', tags)).toBe(true)
++    expect(hasTag('1girl, uncensored', tags)).toBe(false)
++    expect(hasTag('censoredness', tags)).toBe(false)
++    expect(hasTag('bar_censor', ['bar censor'])).toBe(true)
++    expect(hasTag('bar censor', ['bar_censor'])).toBe(true)
++  })
++
++  it('looks at the positive prompt only', () => {
++    const payload = JSON.stringify({
++      input: '1girl, nude',
++      parameters: {
++        negative_prompt: 'censored',
++        v4_prompt: {
++          caption: {
++            base_caption: 'base, penis censored',
++            char_captions: [{ char_caption: 'girl' }]
++          }
++        },
++        v4_negative_prompt: { caption: { base_caption: 'censored', char_captions: [] } }
++      }
++    })
++    const prompt = positivePrompt(payload)
++    expect(prompt).toContain('base, penis censored')
++    expect(prompt).toContain('girl')
++    expect(
++      hasTag(
++        positivePrompt(JSON.stringify({ input: 'x', parameters: { negative_prompt: 'censored' } })),
++        ['censored']
++      )
++    ).toBe(false)
++    expect(positivePrompt('not json')).toBe('')
++    expect(positivePrompt(null)).toBe('')
++  })
++})
++
++describe('custom: auto censor padding steps', () => {
++  it('steps by one when small and two when large, within the limits', () => {
++    expect(stepPad(3, true)).toBe(4)
++    expect(stepPad(6, true)).toBe(8)
++    expect(stepPad(8, false)).toBe(6)
++    expect(stepPad(6, false)).toBe(5)
++    expect(stepPad(AUTO_PAD_MIN, false)).toBe(AUTO_PAD_MIN)
++    expect(stepPad(AUTO_PAD_MAX, true)).toBe(AUTO_PAD_MAX)
++  })
++})
+diff --git a/tests/custom-censor-auto.integration.ts b/tests/custom-censor-auto.integration.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..19f6fbaa7b3445b1c7cda144391e5e9e1e64ea6f
+--- /dev/null
++++ b/tests/custom-censor-auto.integration.ts
+@@ -0,0 +1,273 @@
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
++import { tmpdir } from 'os'
++import { basename, join } from 'path'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { openCensor, saveCensor } from '../src/main/custom/censor'
++import {
++  autoCensorShapes,
++  planAutoCensor,
++  readPicture,
++  runAutoCensorPreset,
++  setAutoCensorDetector,
++  setAutoCensorHooks
++} from '../src/main/custom/censor-auto'
++import type { AutoFound } from '../src/main/custom/censor-auto-core'
++import { runWatchRequest } from '../src/main/custom/top-set'
++import { closeDb, getDb, initDb } from '../src/main/db'
++import { setSetting } from '../src/main/db/settings'
++import { createPreset, createScene, listScenes } from '../src/main/scenes/repo'
++import sharp from '../src/main/sharp'
++import { AUTO_PAD_KEY } from '../src/shared/custom-censor-auto'
++
++// [custom] 딸깍 검열: 전체 딸깍은 태그가 있는 씬만 칠하고 '확인 전 자동칠'로 남긴다. 사람이 확인하면 표시가 빠진다
++const environment = vi.hoisted(() => ({ directory: '' }))
++vi.mock('electron', () => ({
++  app: { getPath: () => environment.directory, getLocale: () => 'ko' },
++  BrowserWindow: { getFocusedWindow: () => null, getAllWindows: () => [] },
++  dialog: {},
++  shell: { trashItem: async () => undefined }
++}))
++
++const W = 16
++const H = 16
++const MARK = 'nais3-auto-censor'
++
++/** 그림 이름(파일 이름)마다 감지 모델이 찾았다고 할 자리 — 4×4 네모 */
++let plan: Record<string, { cls: number; conf: number; x: number; y: number }[]> = {}
++
++beforeEach(() => {
++  environment.directory = mkdtempSync(join(tmpdir(), 'nais3-custom-autocensor-'))
++  initDb()
++  plan = {}
++  setAutoCensorDetector(async (path) => {
++    const pic = await readPicture(path)
++    const found: AutoFound[] = (plan[basename(path)] ?? []).map((f) => ({
++      cls: f.cls,
++      conf: f.conf,
++      region: { x: f.x, y: f.y, width: 4, height: 4, data: new Uint8Array(16).fill(1) }
++    }))
++    return { pic, result: { found, whiteSkipped: 0 } }
++  })
++})
++afterEach(() => {
++  setAutoCensorDetector(null)
++  setAutoCensorHooks({})
++  closeDb()
++  rmSync(environment.directory, { recursive: true, force: true })
++})
++
++async function grayWebp(): Promise<Buffer> {
++  const raw = Buffer.alloc(W * H * 4)
++  for (let p = 0; p < W * H; p++) raw.set([100, 110, 120, 255], p * 4)
++  return sharp(raw, { raw: { width: W, height: H, channels: 4 } })
++    .webp({ lossless: true })
++    .toBuffer()
++}
++
++/** 씬 하나와 대표 이미지 (prompt = 보낸 요청의 긍정 프롬프트) */
++async function sceneWith(preset: number, name: string, prompt: string | null): Promise<string> {
++  const scene = createScene(preset, name)
++  if (prompt === null) return ''
++  const dir = join(environment.directory, 'images')
++  mkdirSync(dir, { recursive: true })
++  const file = join(dir, `${name}.webp`)
++  writeFileSync(file, await grayWebp())
++  const payload = JSON.stringify({
++    input: prompt,
++    parameters: {
++      negative_prompt: 'censored',
++      v4_prompt: { caption: { base_caption: prompt, char_captions: [] } }
++    }
++  })
++  getDb()
++    .prepare(
++      `INSERT INTO images (file_path, payload_json, kind, seed, scene_id, favorite, created_at)
++       VALUES (?, ?, 'scene', 1, ?, 0, '2026-12-05 10:00:00')`
++    )
++    .run(file, payload, scene)
++  return file
++}
++
++/** 칠한 정도 — 흰색이면 true */
++async function whiteAt(file: string, x: number, y: number): Promise<boolean> {
++  const data = await sharp(file).removeAlpha().raw().toBuffer()
++  const i = (y * W + x) * 3
++  return data[i] === 255 && data[i + 1] === 255 && data[i + 2] === 255
++}
++
++const autoFlag = (file: string): unknown =>
++  (
++    getDb()
++      .prepare(
++        'SELECT c.auto FROM custom_censor c JOIN images i ON i.id = c.image_id WHERE i.file_path = ?'
++      )
++      .get(file) as { auto: number } | undefined
++  )?.auto
++
++describe('custom: auto censor all', () => {
++  it('paints tagged scenes, only flags untagged ones, and skips painted or empty scenes', async () => {
++    const preset = createPreset('딸깍')
++    const tagged = await sceneWith(preset, 'a', '1girl, penis censored')
++    const untagged = await sceneWith(preset, 'b', '1girl, nude')
++    const empty = await sceneWith(preset, 'c', '1girl, censored')
++    await sceneWith(preset, 'd', null)
++    const manual = await sceneWith(preset, 'e', '1girl, censored')
++    plan = {
++      'a.webp': [{ cls: 1, conf: 0.8, x: 4, y: 4 }],
++      'b.webp': [{ cls: 2, conf: 0.5, x: 8, y: 8 }],
++      'e.webp': [{ cls: 1, conf: 0.9, x: 0, y: 0 }]
++    }
++    // e는 사람이 먼저 칠해 둔 씬
++    const maskRaw = Buffer.alloc(W * H * 4)
++    maskRaw.set([255, 255, 255, 255], 0)
++    const maskPng = await sharp(maskRaw, { raw: { width: W, height: H, channels: 4 } })
++      .png()
++      .toBuffer()
++    await saveCensor(manual, maskPng.toString('base64'))
++
++    expect(planAutoCensor(preset)).toMatchObject({
++      total: 5,
++      tagged: 2,
++      untagged: 1,
++      already: 1,
++      noImage: 1,
++      tags: 'censored'
++    })
++
++    const painted: number[] = []
++    const progress: number[] = []
++    setAutoCensorHooks({
++      painted: (sceneId) => painted.push(sceneId),
++      progress: (p) => progress.push(p.done)
++    })
++    const summary = await runAutoCensorPreset(preset)
++    expect(summary).toMatchObject({
++      preset: '딸깍',
++      total: 5,
++      painted: ['a'],
++      already: 1,
++      none: ['c'],
++      untagged: 1,
++      suspects: [{ scene: 'b', part: 'anus', conf: 0.5 }],
++      failed: [],
++      noImage: 1,
++      canceled: false
++    })
++    expect(painted).toHaveLength(1)
++    expect(progress.at(-1)).toBe(5)
++
++    // a: 새 그림이 대표 이미지 — 칠 여유 3px까지 흰색, 확인 전 표시 (EXIF + DB)
++    const cover = listScenes(preset).find((s) => s.name === 'a')!.thumbnailPath
++    expect(cover).not.toBe(tagged)
++    expect(await whiteAt(cover, 4, 4)).toBe(true)
++    expect(await whiteAt(cover, 2, 2)).toBe(true) // 넓힌 자리
++    expect(await whiteAt(cover, 0, 0)).toBe(false)
++    expect(readFileSync(cover).includes(MARK)).toBe(true)
++    expect(autoFlag(cover)).toBe(1)
++    expect(await whiteAt(tagged, 4, 4)).toBe(false) // 원본은 그대로
++    // b·c는 칠하지 않는다
++    expect(listScenes(preset).find((s) => s.name === 'b')!.thumbnailPath).toBe(untagged)
++    expect(listScenes(preset).find((s) => s.name === 'c')!.thumbnailPath).toBe(empty)
++
++    // 다시 돌리면 a는 이미 칠한 씬
++    const again = await runAutoCensorPreset(preset)
++    expect(again).toMatchObject({ painted: [], already: 2 })
++  })
++
++  it('opens an auto-painted picture as not checked, and a save by hand removes the mark', async () => {
++    const preset = createPreset('확인')
++    await sceneWith(preset, 'a', 'censored')
++    plan = { 'a.webp': [{ cls: 3, conf: 0.9, x: 6, y: 6 }] }
++    await runAutoCensorPreset(preset)
++    const cover = listScenes(preset)[0].thumbnailPath
++    const opened = await openCensor(cover)
++    expect(opened).toMatchObject({ auto: true })
++    expect(opened.maskBase64).not.toBeNull()
++
++    // 화면의 `확인` = 지금 칠한 그대로 다시 저장 (화면은 밝기 마스크를 흰색 + 알파로 바꿔 보낸다)
++    const gray = await sharp(Buffer.from(opened.maskBase64!, 'base64'))
++      .extractChannel(0)
++      .raw()
++      .toBuffer()
++    const rgba = Buffer.alloc(W * H * 4)
++    for (let p = 0; p < W * H; p++) rgba.set([255, 255, 255, gray[p]], p * 4)
++    const layer = await sharp(rgba, { raw: { width: W, height: H, channels: 4 } })
++      .png()
++      .toBuffer()
++    const saved = await saveCensor(cover, layer.toString('base64'))
++    expect(saved).toMatchObject({ filePath: cover, created: false })
++    expect(readFileSync(cover).includes(MARK)).toBe(false)
++    expect(autoFlag(cover)).toBe(0)
++    expect((await openCensor(cover)).auto).toBe(false)
++    expect(await whiteAt(cover, 6, 6)).toBe(true)
++    expect(await whiteAt(cover, 0, 0)).toBe(false)
++  })
++
++  it('uses the padding setting and the target tags given', async () => {
++    setSetting(AUTO_PAD_KEY, '0')
++    const preset = createPreset('태그')
++    await sceneWith(preset, 'a', '1girl, mosaic censoring')
++    await sceneWith(preset, 'b', '1girl, censored')
++    plan = {
++      'a.webp': [{ cls: 1, conf: 0.6, x: 4, y: 4 }],
++      'b.webp': [{ cls: 1, conf: 0.6, x: 4, y: 4 }]
++    }
++    const summary = await runAutoCensorPreset(preset, { tagText: 'mosaic censoring' })
++    expect(summary).toMatchObject({ painted: ['a'], tags: 'mosaic censoring', untagged: 1 })
++    const cover = listScenes(preset).find((s) => s.name === 'a')!.thumbnailPath
++    expect(await whiteAt(cover, 4, 4)).toBe(true)
++    expect(await whiteAt(cover, 3, 4)).toBe(false) // 여유 0
++  })
++
++  it('returns shapes for one picture, and asks for a model when none is set', async () => {
++    const preset = createPreset('한 장')
++    const file = await sceneWith(preset, 'a', 'censored')
++    plan = { 'a.webp': [{ cls: 6, conf: 0.7, x: 2, y: 2 }] }
++    const result = await autoCensorShapes(file, 1)
++    expect(result.found).toEqual([{ part: 'testicles', conf: 0.7 }])
++    expect(result.shapes).toHaveLength(1)
++    expect(result.shapes[0]).toMatchObject({ x: 1, y: 1, width: 6, height: 6 })
++
++    setAutoCensorDetector(null)
++    expect(await autoCensorShapes(file)).toMatchObject({ needModel: true, shapes: [] })
++    await expect(runAutoCensorPreset(preset)).rejects.toThrow()
++  })
++})
++
++describe('custom: auto censor request files', () => {
++  const watch = (): string => {
++    const dir = join(environment.directory, 'watch')
++    mkdirSync(dir, { recursive: true })
++    return dir
++  }
++  const request = (name: string, body: unknown): string => {
++    writeFileSync(join(watch(), name), JSON.stringify(body))
++    return name
++  }
++  const result = (name: string): Record<string, unknown> =>
++    JSON.parse(
++      readFileSync(join(watch(), name.replace('.request.json', '.result.json')), 'utf-8')
++    ) as Record<string, unknown>
++
++  it('runs auto censor on the named preset and writes the summary to the result file', async () => {
++    const preset = createPreset('요청 딸깍')
++    await sceneWith(preset, 'a', 'censored')
++    plan = { 'a.webp': [{ cls: 1, conf: 0.9, x: 4, y: 4 }] }
++    const file = request('d.request.json', { action: 'autoCensor', preset: '요청 딸깍' })
++    const event = await runWatchRequest(watch(), file)
++    expect(event.ok).toBe(true)
++    expect(event.autoCensor).toMatchObject({ painted: ['a'] })
++    expect(result(file)).toMatchObject({ autoCensor: { painted: ['a'], preset: '요청 딸깍' } })
++
++    const missing = request('m.request.json', { action: 'autoCensor', preset: '없는 프리셋' })
++    expect((await runWatchRequest(watch(), missing)).ok).toBe(false)
++  })
++
++  it('refuses a model path that is not a usable .onnx file', async () => {
++    const file = request('c.request.json', { action: 'censorModel', path: 'missing.onnx' })
++    const event = await runWatchRequest(watch(), file)
++    expect(event.ok).toBe(false)
++    expect(event.errors[0]).toContain('missing.onnx')
++    expect(existsSync(join(watch(), 'c.result.json'))).toBe(true)
 +  })
 +})
 diff --git a/tests/custom-censor-sam.integration.ts b/tests/custom-censor-sam.integration.ts
@@ -13198,10 +15703,10 @@ index 0000000000000000000000000000000000000000..0a03def7b7fc26d371c0119882b218be
 +})
 diff --git a/tests/custom-censor.integration.ts b/tests/custom-censor.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa2dbdc561a9169c23fed4b2f37498b9da6da299
+index 0000000000000000000000000000000000000000..b52b8069e6751aaae31f0cf9084136ac736b7d1b
 --- /dev/null
 +++ b/tests/custom-censor.integration.ts
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { tmpdir } from 'os'
 +import { join } from 'path'
@@ -13311,7 +15816,8 @@ index 0000000000000000000000000000000000000000..aa2dbdc561a9169c23fed4b2f37498b9
 +      basePath: file,
 +      width: W,
 +      height: H,
-+      maskBase64: null
++      maskBase64: null,
++      auto: false
 +    })
 +    const saved = await saveCensor(file, await maskPng())
 +    expect(saved).toMatchObject({ sceneId: scene, created: true })
@@ -17518,10 +20024,10 @@ index 0000000000000000000000000000000000000000..cb86c0426ddd812e7525dffeb09d8b35
 +})
 diff --git a/tests/custom-watch-folder.integration.ts b/tests/custom-watch-folder.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..610ab32101681f3cb5877fcc7cd205a003f4d80c
+index 0000000000000000000000000000000000000000..3de6244491857b85a1e9fa175d4af366bd06a8e3
 --- /dev/null
 +++ b/tests/custom-watch-folder.integration.ts
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,366 @@
 +import {
 +  existsSync,
 +  mkdirSync,
@@ -17721,6 +20227,35 @@ index 0000000000000000000000000000000000000000..610ab32101681f3cb5877fcc7cd205a0
 +    expect(existsSync(join(watchDir, '../out.result.json'))).toBe(false)
 +  })
 +
++  it('imports piled-up files in the order they were written, so an old v9 never overwrites v10', () => {
++    const preset = createPreset('순서')
++    const scene = createScene(preset, '001')
++    // v10을 나중에 썼다 — 이름순이면 v10이 v9보다 먼저라 v9가 덮어쓴다
++    drop('set_v9.json', { preset: '순서', scenes: [{ name: '001', prompt: 'nine' }] })
++    drop('set_v10.json', { preset: '순서', scenes: [{ name: '001', prompt: 'ten' }] })
++    expect(settle().map((e) => e.file)).toEqual(['set_v9.json', 'set_v10.json'])
++    expect(getScene(scene)?.prompt).toBe('ten')
++  })
++
++  it('breaks a tie in write time by number-aware name order', () => {
++    const preset = createPreset('같은 시각')
++    const scene = createScene(preset, '001')
++    for (const [name, prompt] of [
++      ['t_v10.json', 'ten'],
++      ['t_v9.json', 'nine']
++    ]) {
++      const path = join(watchDir, name)
++      writeFileSync(
++        path,
++        JSON.stringify({ preset: '같은 시각', scenes: [{ name: '001', prompt }] })
++      )
++      const at = new Date(SINCE + 30_000)
++      utimesSync(path, at, at)
++    }
++    expect(settle().map((e) => e.file)).toEqual(['t_v9.json', 't_v10.json'])
++    expect(getScene(scene)?.prompt).toBe('ten')
++  })
++
 +  it('puts new scenes at their number instead of the end', () => {
 +    const preset = createPreset('번호 자리')
 +    for (const name of ['001', '003', '메모용', '005']) createScene(preset, name)
@@ -17808,9 +20343,10 @@ index 0000000000000000000000000000000000000000..610ab32101681f3cb5877fcc7cd205a0
 +    drop('broken.json', '{ not json')
 +    drop('empty.json', { preset: 'D1', scenes: [] })
 +    drop('settings.json', { theme: 'dark' })
++    // 쓴 순서대로 처리한다
 +    expect(settle().map((e) => [e.file, e.ok, e.reason])).toEqual([
-+      ['broken.json', false, 'unrecognized'],
 +      ['D1_N1.json', false, 'ambiguousPreset'],
++      ['broken.json', false, 'unrecognized'],
 +      ['empty.json', false, 'empty'],
 +      ['settings.json', false, 'unrecognized']
 +    ])
@@ -17981,6 +20517,368 @@ index 6258abeda090c7cf0ae7bc90759e90f96979e26d..7aaba2e71f185479773c368811f772b0
    it('폴더 이동 시 소속 아이템이 블록째 따라간다', () => {
      const r = moveRow(folders, items, 'f-1', 'f-2')
      expect(keys(r.folders, r.items)).toEqual([
+diff --git a/tests/mask-geometry.test.ts b/tests/mask-geometry.test.ts
+index 7e24771194226a1c341b9530d3626591ea19b8b6..1b3e42527dbe311948b69a8b8a7bdea8b2a783ba 100644
+--- a/tests/mask-geometry.test.ts
++++ b/tests/mask-geometry.test.ts
+@@ -1,5 +1,9 @@
+ import { describe, expect, it } from 'vitest'
+-import { rasterizeBrushOutline, zoomAroundPoint } from '../src/renderer/src/lib/mask-geometry'
++import {
++  createBrushOutlineStamp,
++  rasterizeBrushOutline,
++  zoomAroundPoint
++} from '../src/renderer/src/lib/mask-geometry'
+ 
+ describe('인페인트 브러시 윤곽', () => {
+   it('원형 윤곽을 원본 이미지 픽셀에만 래스터화한다', () => {
+@@ -28,6 +32,34 @@ describe('인페인트 브러시 윤곽', () => {
+     expect(raster.left + raster.width).toBeLessThanOrEqual(32)
+     expect(raster.top + raster.height).toBeLessThanOrEqual(32)
+   })
++
++  it('캐시된 스탬프를 정수 좌표에 배치하면 직접 래스터화와 픽셀 단위로 일치한다', () => {
++    for (const shape of ['round', 'square'] as const) {
++      for (const size of [2, 15, 28, 33]) {
++        const stamp = createBrushOutlineStamp(size, shape)
++        for (const center of [
++          { x: 40, y: 40 },
++          { x: 1, y: 2 },
++          { x: 78, y: 77 }
++        ]) {
++          const direct = rasterizeBrushOutline(80, 80, center, size, shape)!
++          const stampLeft = center.x - stamp.origin
++          const stampTop = center.y - stamp.origin
++          for (let y = 0; y < direct.height; y++) {
++            for (let x = 0; x < direct.width; x++) {
++              const sx = direct.left + x - stampLeft
++              const sy = direct.top + y - stampTop
++              const di = (y * direct.width + x) * 4
++              const si = (sy * stamp.raster.width + sx) * 4
++              expect(stamp.raster.data.subarray(si, si + 4)).toEqual(
++                direct.data.subarray(di, di + 4)
++              )
++            }
++          }
++        }
++      }
++    }
++  })
+ })
+ 
+ describe('이미지 확대 기준점', () => {
+diff --git a/tests/mask-workspace.test.ts b/tests/mask-workspace.test.ts
+index ecdb2eb3c57f12a9e7ef837c3d249c3ba1e7a1da..0bdeae397f79020e5d4ad427ae438ab34cd25f6e 100644
+--- a/tests/mask-workspace.test.ts
++++ b/tests/mask-workspace.test.ts
+@@ -66,3 +66,307 @@ it('Escape in mask display popover only dismisses the popover', async () => {
+   )
+   expect(cancel).toHaveBeenCalledOnce()
+ })
++
++it('renders display once per completed stroke, reuses cached brush stamp, and binds keydown once', async () => {
++  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
++  useLanguageStore.setState({ lang: 'ko' })
++  window.nais = { invoke: vi.fn().mockResolvedValue({ value: null }) } as unknown as NaisApi
++
++  const rafQueue: FrameRequestCallback[] = []
++  vi.stubGlobal(
++    'requestAnimationFrame',
++    vi.fn((cb: FrameRequestCallback) => {
++      rafQueue.push(cb)
++      return rafQueue.length
++    })
++  )
++  vi.stubGlobal('cancelAnimationFrame', vi.fn())
++
++  const addListenerSpy = vi.spyOn(window, 'addEventListener')
++  const getImageData = vi.fn(() => ({ data: new Uint8ClampedArray(64 * 64 * 4) }))
++  const createImageData = vi.fn((w: number, h: number) => ({
++    data: new Uint8ClampedArray(w * h * 4)
++  }))
++  const putImageData = vi.fn()
++  const drawImage = vi.fn()
++  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
++    () =>
++      ({
++        getImageData,
++        createImageData,
++        putImageData,
++        drawImage,
++        clearRect: vi.fn(),
++        save: vi.fn(),
++        restore: vi.fn(),
++        beginPath: vi.fn(),
++        arc: vi.fn(),
++        fill: vi.fn(),
++        fillRect: vi.fn()
++      }) as unknown as CanvasRenderingContext2D
++  )
++
++  const div = document.createElement('div')
++  document.body.append(div)
++  const root = createRoot(div)
++  cleanup = async () => {
++    await act(async () => root.unmount())
++    div.remove()
++  }
++
++  await act(async () =>
++    root.render(
++      h(MaskWorkspace, {
++        imageBase64: 'AAAA',
++        width: 64,
++        height: 64,
++        onConfirm: vi.fn(),
++        onCancel: vi.fn()
++      })
++    )
++  )
++
++  const canvases = div.querySelectorAll('canvas')
++  const cursorCanvas = canvases[1] as HTMLCanvasElement
++  vi.spyOn(cursorCanvas, 'getBoundingClientRect').mockReturnValue({
++    left: 0,
++    top: 0,
++    width: 64,
++    height: 64,
++    right: 64,
++    bottom: 64,
++    x: 0,
++    y: 0,
++    toJSON: () => ({})
++  })
++  cursorCanvas.setPointerCapture = vi.fn()
++
++  getImageData.mockClear()
++  createImageData.mockClear()
++  drawImage.mockClear()
++  const keydownBindingsAfterMount = addListenerSpy.mock.calls.filter(
++    ([e]) => e === 'keydown'
++  ).length
++
++  await act(async () => {
++    cursorCanvas.dispatchEvent(
++      new PointerEvent('pointerdown', {
++        pointerId: 1,
++        button: 0,
++        clientX: 10,
++        clientY: 10,
++        bubbles: true
++      })
++    )
++    cursorCanvas.dispatchEvent(
++      new PointerEvent('pointermove', { pointerId: 1, clientX: 20, clientY: 20, bubbles: true })
++    )
++    cursorCanvas.dispatchEvent(
++      new PointerEvent('pointermove', { pointerId: 1, clientX: 30, clientY: 30, bubbles: true })
++    )
++    while (rafQueue.length) rafQueue.shift()!(16)
++    cursorCanvas.dispatchEvent(
++      new PointerEvent('pointerup', { pointerId: 1, clientX: 30, clientY: 30, bubbles: true })
++    )
++  })
++
++  // Completing a stroke runs renderDisplay exactly once (not twice) and reuses display ImageData
++  expect(getImageData).toHaveBeenCalledTimes(1)
++  // Stamp canvas created once across pointerdown + multiple pointermoves
++  expect(createImageData).toHaveBeenCalledTimes(1)
++  expect(drawImage).toHaveBeenCalledTimes(2)
++  // Keydown listener was not re-bound on re-render
++  expect(addListenerSpy.mock.calls.filter(([e]) => e === 'keydown').length).toBe(
++    keydownBindingsAfterMount
++  )
++})
++
++// 데이터 캔버스에 실제로 그려진 순서를 기록하는 가짜 2D 컨텍스트.
++// 전체 clearRect는 기록을 비우므로, 최종 기록이 같으면 같은 마스크라는 뜻이다
++interface RecordingContext {
++  ops: string[]
++}
++function recordingContext(canvas: HTMLCanvasElement): RecordingContext {
++  const ops: string[] = []
++  const ctx = {
++    ops,
++    save: () => ops.push('save'),
++    restore: () => ops.push('restore'),
++    beginPath: () => ops.push('beginPath'),
++    arc: (...args: number[]) => ops.push(`arc ${args.join(',')}`),
++    fill(this: { globalCompositeOperation?: string }) {
++      ops.push(`fill ${this.globalCompositeOperation}`)
++    },
++    fillRect: (...args: number[]) => ops.push(`fillRect ${args.join(',')}`),
++    clearRect: (x: number, y: number, w: number, h: number) => {
++      if (x <= 0 && y <= 0 && w >= canvas.width && h >= canvas.height) ops.length = 0
++      else ops.push(`clearRect ${x},${y},${w},${h}`)
++    },
++    putImageData: () => ops.push('putImageData'),
++    drawImage: () => ops.push('drawImage'),
++    getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) }),
++    createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
++    setLineDash: () => {},
++    strokeRect: () => {}
++  }
++  return ctx as unknown as RecordingContext
++}
++
++async function mountRecordingWorkspace(initialMaskBase64?: string): Promise<{
++  div: HTMLDivElement
++  cursorCanvas: HTMLCanvasElement
++  dataOps: () => string[]
++  images: { onload: (() => void) | null }[]
++}> {
++  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
++  useLanguageStore.setState({ lang: 'en' })
++  window.nais = { invoke: vi.fn().mockResolvedValue({ value: null }) } as unknown as NaisApi
++  vi.stubGlobal(
++    'requestAnimationFrame',
++    vi.fn(() => 1)
++  )
++  vi.stubGlobal('cancelAnimationFrame', vi.fn())
++  const images: { onload: (() => void) | null; src: string }[] = []
++  vi.stubGlobal(
++    'Image',
++    class {
++      onload: (() => void) | null = null
++      src = ''
++      constructor() {
++        images.push(this)
++      }
++    }
++  )
++  const contexts = new Map<HTMLCanvasElement, RecordingContext>()
++  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
++    this: HTMLCanvasElement
++  ) {
++    let ctx = contexts.get(this)
++    if (!ctx) {
++      ctx = recordingContext(this)
++      contexts.set(this, ctx)
++    }
++    return ctx as unknown as CanvasRenderingContext2D
++  })
++
++  const div = document.createElement('div')
++  document.body.append(div)
++  const root = createRoot(div)
++  cleanup = async () => {
++    await act(async () => root.unmount())
++    div.remove()
++  }
++  await act(async () =>
++    root.render(
++      h(MaskWorkspace, {
++        imageBase64: 'AAAA',
++        initialMaskBase64,
++        width: 64,
++        height: 64,
++        onConfirm: vi.fn(),
++        onCancel: vi.fn()
++      })
++    )
++  )
++  const cursorCanvas = div.querySelectorAll('canvas')[1] as HTMLCanvasElement
++  vi.spyOn(cursorCanvas, 'getBoundingClientRect').mockReturnValue({
++    left: 0,
++    top: 0,
++    width: 64,
++    height: 64,
++    right: 64,
++    bottom: 64,
++    x: 0,
++    y: 0,
++    toJSON: () => ({})
++  })
++  cursorCanvas.setPointerCapture = vi.fn()
++  // 화면에 붙지 않은 64×64 캔버스 중 가장 먼저 컨텍스트를 얻은 것이 데이터 캔버스다
++  // (초기 마스크 디코딩용 캔버스는 그 뒤에 생긴다)
++  const dataOps = (): string[] => {
++    const data = [...contexts.entries()].find(
++      ([canvas]) => !div.contains(canvas) && canvas.width === 64 && canvas.height === 64
++    )
++    expect(data).toBeTruthy()
++    return [...data![1].ops]
++  }
++  return { div, cursorCanvas, dataOps, images }
++}
++
++function pointer(canvas: HTMLCanvasElement, type: string, x: number, y: number): void {
++  canvas.dispatchEvent(
++    new PointerEvent(type, { pointerId: 1, button: 0, clientX: x, clientY: y, bubbles: true })
++  )
++}
++function historyKey(shiftKey: boolean): void {
++  window.dispatchEvent(
++    new KeyboardEvent('keydown', {
++      key: 'z',
++      code: 'KeyZ',
++      ctrlKey: true,
++      shiftKey,
++      bubbles: true,
++      cancelable: true
++    })
++  )
++}
++// 실행 취소 → 다시 실행은 기록만으로 캔버스를 처음부터 다시 만든다. 덧그린 결과와 같아야 한다
++async function expectCanvasMatchesHistory(dataOps: () => string[]): Promise<void> {
++  const incremental = dataOps()
++  await act(async () => {
++    historyKey(false)
++    historyKey(true)
++  })
++  expect(incremental).toEqual(dataOps())
++}
++
++it('keeps the mask in step with history when undo is pressed mid-stroke', async () => {
++  const { cursorCanvas, dataOps } = await mountRecordingWorkspace()
++  await act(async () => {
++    pointer(cursorCanvas, 'pointerdown', 5, 5)
++    pointer(cursorCanvas, 'pointermove', 15, 5)
++    pointer(cursorCanvas, 'pointerup', 15, 5)
++  })
++  await act(async () => {
++    pointer(cursorCanvas, 'pointerdown', 10, 40)
++    pointer(cursorCanvas, 'pointermove', 30, 40)
++    historyKey(false)
++    pointer(cursorCanvas, 'pointermove', 50, 40)
++    pointer(cursorCanvas, 'pointerup', 50, 40)
++  })
++  const ops = dataOps()
++  // 첫 획은 취소됐고, 둘째 획은 시작점부터 끝까지 남아 있어야 한다
++  expect(ops.some((op) => op.startsWith('arc 5,5,'))).toBe(false)
++  expect(ops.some((op) => op.startsWith('arc 10,40,'))).toBe(true)
++  await expectCanvasMatchesHistory(dataOps)
++})
++
++it('keeps the mask in step with history when fill is pressed mid-stroke', async () => {
++  const { div, cursorCanvas, dataOps } = await mountRecordingWorkspace()
++  const fill = div.querySelector('button[title="Fill mask"]') as HTMLButtonElement
++  expect(fill).toBeTruthy()
++  await act(async () => {
++    pointer(cursorCanvas, 'pointerdown', 10, 40)
++    pointer(cursorCanvas, 'pointermove', 30, 40)
++    fill.click()
++    pointer(cursorCanvas, 'pointermove', 50, 40)
++    pointer(cursorCanvas, 'pointerup', 50, 40)
++  })
++  await expectCanvasMatchesHistory(dataOps)
++})
++
++it('keeps strokes drawn before the initial mask finishes decoding', async () => {
++  const { cursorCanvas, dataOps, images } = await mountRecordingWorkspace('AAAA')
++  expect(images).toHaveLength(1)
++  await act(async () => {
++    pointer(cursorCanvas, 'pointerdown', 10, 40)
++    pointer(cursorCanvas, 'pointermove', 30, 40)
++    images[0].onload!()
++    pointer(cursorCanvas, 'pointermove', 50, 40)
++    pointer(cursorCanvas, 'pointerup', 50, 40)
++  })
++  const ops = dataOps()
++  expect(ops[0]).toBe('putImageData')
++  expect(ops.some((op) => op.startsWith('arc 10,40,'))).toBe(true)
++  await expectCanvasMatchesHistory(dataOps)
++})
 diff --git a/tests/scene-import-formats.test.ts b/tests/scene-import-formats.test.ts
 index 6ac29c37ed6a8be41e3a268a1af032d48431fb1e..7d1323b19b548c10982a87742d229af0ad606988 100644
 --- a/tests/scene-import-formats.test.ts
