@@ -728,11 +728,11 @@ index 0000000000000000000000000000000000000000..031bfda1ddf46506be10e3842baef154
 +}
 diff --git a/src/main/custom/censor-auto.ts b/src/main/custom/censor-auto.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..cddb6bcff7a82703a66e8e2f36e6033cde95ca6e
+index 0000000000000000000000000000000000000000..24d095a1292cd5c8c905806bd327f7a0a96a436c
 --- /dev/null
 +++ b/src/main/custom/censor-auto.ts
-@@ -0,0 +1,399 @@
-+import { existsSync, statSync } from 'fs'
+@@ -0,0 +1,401 @@
++import { existsSync, readFileSync, statSync } from 'fs'
 +import { createRequire } from 'node:module'
 +import { extname } from 'path'
 +import type * as Ort from 'onnxruntime-node'
@@ -876,7 +876,9 @@ index 0000000000000000000000000000000000000000..cddb6bcff7a82703a66e8e2f36e6033c
 +}
 +
 +export async function readPicture(path: string): Promise<Picture> {
-+  const { data, info } = await sharp(path)
++  // 파일을 먼저 읽어 넘긴다 — 경로로 열면 sharp(libvips)가 파일을 열어 둔 채 캐시해서
++  // Windows에서 그 그림을 지우거나 옮길 수 없게 된다 (전체 딸깍은 많은 그림을 연다)
++  const { data, info } = await sharp(readFileSync(path))
 +    .removeAlpha()
 +    .toColourspace('srgb')
 +    .raw()
@@ -1192,10 +1194,10 @@ index 0000000000000000000000000000000000000000..349aabd292678f5d77f6e79a77c7fc90
 +}
 diff --git a/src/main/custom/censor-sam.ts b/src/main/custom/censor-sam.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..65067a8f2446be8ea69275e32ff2e51f03e9bdd1
+index 0000000000000000000000000000000000000000..dc3570e6cb5b47572385a1c3a3c8e41e40ac53c9
 --- /dev/null
 +++ b/src/main/custom/censor-sam.ts
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,313 @@
 +import { createHash } from 'crypto'
 +import {
 +  createWriteStream,
@@ -1380,7 +1382,8 @@ index 0000000000000000000000000000000000000000..65067a8f2446be8ea69275e32ff2e51f
 +async function loadPicture(path: string): Promise<Picture> {
 +  const key = `${path}|${statSync(path).mtimeMs}`
 +  if (picture?.key === key) return picture
-+  const { data, info } = await sharp(path)
++  // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 그림이 잠긴 채로 남을 수 있다
++  const { data, info } = await sharp(readFileSync(path))
 +    .removeAlpha()
 +    .toColourspace('srgb')
 +    .raw()
@@ -1737,10 +1740,10 @@ index 0000000000000000000000000000000000000000..cc7365687c6675e105ddd8418491c40d
 +}
 diff --git a/src/main/custom/censor.ts b/src/main/custom/censor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..84140f4a3942de453b404a8fb5584d0b5821eb7c
+index 0000000000000000000000000000000000000000..40022e64d963883cf6fdc5080f28d8a9f00658ca
 --- /dev/null
 +++ b/src/main/custom/censor.ts
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,324 @@
 +import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 +import { extname } from 'path'
 +import type { CensorOpenResult, CensorSaveResult } from '../../shared/types'
@@ -1833,7 +1836,8 @@ index 0000000000000000000000000000000000000000..84140f4a3942de453b404a8fb5584d0b
 +  const saved = row ? censorOf(row) : undefined
 +  // 원본이 옮겨졌거나 지워졌으면 칠한 그림을 바탕으로 쓴다 (그때는 지우개로 되살릴 수 없다)
 +  const basePath = saved && existsSync(saved.source_path) ? saved.source_path : filePath
-+  const meta = await sharp(basePath).metadata()
++  // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 원본이 잠긴 채로 남을 수 있다
++  const meta = await sharp(readFileSync(basePath)).metadata()
 +  const reopened = !!saved && basePath !== filePath
 +  return {
 +    basePath,
@@ -15162,10 +15166,10 @@ index 0000000000000000000000000000000000000000..7e22db5cb116d06cd11bae43074c8c73
 +})
 diff --git a/tests/custom-censor-auto.integration.ts b/tests/custom-censor-auto.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..19f6fbaa7b3445b1c7cda144391e5e9e1e64ea6f
+index 0000000000000000000000000000000000000000..dd7ffaafc05546586baf0bac95033b518ca27865
 --- /dev/null
 +++ b/tests/custom-censor-auto.integration.ts
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,275 @@
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { tmpdir } from 'os'
 +import { basename, join } from 'path'
@@ -15221,7 +15225,8 @@ index 0000000000000000000000000000000000000000..19f6fbaa7b3445b1c7cda144391e5e9e
 +  setAutoCensorDetector(null)
 +  setAutoCensorHooks({})
 +  closeDb()
-+  rmSync(environment.directory, { recursive: true, force: true })
++  // Windows는 방금 쓴 파일을 잠깐 잡고 있을 수 있다 (백신 검사 등) — 몇 번 다시 해 본다
++  rmSync(environment.directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 +})
 +
 +async function grayWebp(): Promise<Buffer> {
@@ -15258,7 +15263,8 @@ index 0000000000000000000000000000000000000000..19f6fbaa7b3445b1c7cda144391e5e9e
 +
 +/** 칠한 정도 — 흰색이면 true */
 +async function whiteAt(file: string, x: number, y: number): Promise<boolean> {
-+  const data = await sharp(file).removeAlpha().raw().toBuffer()
++  // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 지울 때까지 잠겨 있다
++  const data = await sharp(readFileSync(file)).removeAlpha().raw().toBuffer()
 +  const i = (y * W + x) * 3
 +  return data[i] === 255 && data[i + 1] === 255 && data[i + 2] === 255
 +}
