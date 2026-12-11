@@ -2133,6 +2133,415 @@ index 0000000000000000000000000000000000000000..07fadc2cc98fe3acf138dc062a4de2b9
 +  })
 +  return true
 +}
+diff --git a/src/main/custom/contact-sheet.ts b/src/main/custom/contact-sheet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f8411667e8d1d6d539485a2e466cf40edce89bf
+--- /dev/null
++++ b/src/main/custom/contact-sheet.ts
+@@ -0,0 +1,403 @@
++import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
++import { dirname, extname, isAbsolute, join, resolve } from 'path'
++import type { WatchRequestEvent } from '../../shared/types'
++import { sceneNumberKey } from '../../shared/custom-scene-order'
++import { getDb } from '../db'
++import { t } from '../i18n'
++import { isMemoryPath, scenesRoot } from '../images/storage'
++import { listPresets, listScenes } from '../scenes/repo'
++import sharp from '../sharp'
++
++/**
++ * [custom] 모아보기 — 프리셋의 씬 그림을 한 장(또는 여러 장)의 jpg로 모은다.
++ * 클쟝이 검수할 때 그림을 한 장씩 가져오지 않고 이 파일만 보면 되게.
++ *
++ * `{ "action": "contactSheet", "preset": "이름", "scenes": ["121"] | "range": "101-250",
++ *    "pick": "latest" | "top", "since": "2026-12-11T14:00:00+09:00",
++ *    "perSheet": 20, "cols": 5, "tile": 288, "quality": 80, "to": "F:\\…\\이름.jpg" }`
++ * - scenes·range 둘 다 없으면 프리셋 전체. pick latest = 씬 그림 중 파일 수정 시각이 가장 늦은 것, top = 대표 그림.
++ * - since 뒤에 만든 그림만 넣는다. 그림이 없는 씬은 회색 칸 '없음'으로 자리를 채운다.
++ * - perSheet를 넘으면 `_1.jpg`, `_2.jpg`…로 나눈다. 한 장의 긴 변은 1600px을 넘지 않는다.
++ * - 결과 파일: sheets, tiles(칸마다 쓴 파일), missing, refOn(레퍼런스를 켜고 뽑은 씬), refCheck.
++ */
++
++export const SHEET_MAX_SIDE = 1600
++const GAP = 2
++const BG = { r: 24, g: 24, b: 24 }
++const EMPTY = { r: 85, g: 85, b: 85 }
++
++type Body = Record<string, unknown>
++const norm = (s: string): string => s.normalize('NFC').trim().toLowerCase()
++
++export interface SheetLayout {
++  cols: number
++  tile: number
++  perSheet: number
++  quality: number
++}
++
++const intIn = (v: unknown, min: number, max: number, fallback: number): number => {
++  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN
++  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback
++}
++
++/** 칸 수·크기를 정리한다 — 한 장의 긴 변이 1600px을 넘으면 칸을 줄인다 */
++export function sheetLayout(body: Body, count = Infinity): SheetLayout {
++  const perSheet = intIn(body.perSheet, 1, 100, 20)
++  const cols = Math.min(perSheet, intIn(body.cols, 1, 10, 5))
++  // 실제로 가장 많이 들어가는 장의 줄 수 기준
++  const rows = Math.ceil(Math.min(perSheet, Math.max(1, count)) / cols)
++  let tile = intIn(body.tile, 64, 512, 288)
++  tile = Math.min(tile, Math.floor(SHEET_MAX_SIDE / Math.max(cols, rows)))
++  return { cols, tile, perSheet, quality: intIn(body.quality, 30, 95, 80) }
++}
++
++/** "101-250" → [101, 250] (한쪽만 있으면 그쪽 끝까지) */
++export function parseRange(raw: unknown): [number, number] | null {
++  if (typeof raw !== 'string') return null
++  const m = /^\s*(\d*)\s*[-~]\s*(\d*)\s*$/.exec(raw) ?? /^\s*(\d+)\s*$/.exec(raw)
++  if (!m) return null
++  const lo = m[1] ? Number(m[1]) : 0
++  const hi = m[2] === undefined ? lo : m[2] ? Number(m[2]) : Infinity
++  return lo <= hi ? [lo, hi] : [hi, lo]
++}
++
++/** 씬 이름의 앞 번호가 범위 안인지 (904b → 904) */
++export function inRange(name: string, range: [number, number]): boolean {
++  const key = sceneNumberKey(name)
++  return !!key && key[0] >= range[0] && key[0] <= range[1]
++}
++
++/** 보낸 요청에 레퍼런스(director_reference_descriptions)가 있었는지. 못 읽으면 null */
++export function referenceOn(payloadJson: string | null | undefined): boolean | null {
++  if (!payloadJson) return null
++  try {
++    const body = JSON.parse(payloadJson) as { parameters?: Record<string, unknown> }
++    const refs = body?.parameters?.director_reference_descriptions
++    return Array.isArray(refs) ? refs.length > 0 : refs != null
++  } catch {
++    return null
++  }
++}
++
++/** 시트 파일 경로 — 여러 장이면 `_1`, `_2`… */
++export function sheetPaths(base: string, count: number): string[] {
++  if (count <= 1) return [base]
++  const ext = extname(base)
++  const stem = base.slice(0, base.length - ext.length)
++  return Array.from({ length: count }, (_, i) => `${stem}_${i + 1}${ext}`)
++}
++
++const stamp = (d: Date): string => {
++  const p = (n: number): string => String(n).padStart(2, '0')
++  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
++}
++
++const escapeMarkup = (s: string): string =>
++  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
++
++/** 한글이 나오는 시스템 글꼴 파일 (Windows: 맑은 고딕) — 없으면 글꼴 이름만으로 찾는다 */
++function koreanFont(): { font: string; fontfile?: string } {
++  const windir = process.env.WINDIR || process.env.SystemRoot
++  if (windir)
++    for (const [file, family] of [
++      ['malgunbd.ttf', 'Malgun Gothic Bold'],
++      ['malgun.ttf', 'Malgun Gothic']
++    ]) {
++      const path = join(windir, 'Fonts', file)
++      if (existsSync(path)) return { font: family, fontfile: path }
++    }
++  return { font: 'Noto Sans CJK KR Bold' }
++}
++
++/** 왼쪽 위 검은 띠 + 흰 글씨 — 칸보다 길면 자른다 */
++async function labelImage(text: string, maxWidth: number, px: number): Promise<Buffer | null> {
++  const { font, fontfile } = koreanFont()
++  try {
++    const glyphs = await sharp({
++      text: {
++        text: `<span foreground="white">${escapeMarkup(text)}</span>`,
++        font: `${font} ${px}`,
++        ...(fontfile ? { fontfile } : {}),
++        rgba: true,
++        dpi: 72,
++        wrap: 'none'
++      }
++    })
++      .png()
++      .toBuffer({ resolveWithObject: true })
++    const padX = Math.round(px * 0.4)
++    const padY = Math.round(px * 0.2)
++    const w = Math.min(maxWidth, glyphs.info.width + padX * 2)
++    const h = glyphs.info.height + padY * 2
++    const textPart =
++      glyphs.info.width > w - padX * 2
++        ? await sharp(glyphs.data)
++            .extract({ left: 0, top: 0, width: w - padX * 2, height: glyphs.info.height })
++            .png()
++            .toBuffer()
++        : glyphs.data
++    return await sharp({
++      create: { width: w, height: h, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0.78 } }
++    })
++      .composite([{ input: textPart, left: padX, top: padY }])
++      .png()
++      .toBuffer()
++  } catch {
++    // libvips에 글자 그리기(text)가 없는 빌드 — 글씨 없이 그림만 넣는다
++    return null
++  }
++}
++
++export interface Pick {
++  file: string
++  mtime: number
++  payload: string | null
++}
++
++interface ImageRow {
++  file_path: string
++  payload_json: string | null
++}
++
++function sceneImages(sceneId: number): ImageRow[] {
++  return getDb()
++    .prepare('SELECT file_path, payload_json FROM images WHERE scene_id = ?')
++    .all(sceneId) as ImageRow[]
++}
++
++function mtimeOf(file: string): number | null {
++  try {
++    return statSync(file).mtimeMs
++  } catch {
++    return null
++  }
++}
++
++/** 씬 하나에서 넣을 그림 — 없으면 null */
++function pickImage(
++  sceneId: number,
++  thumbnailPath: string,
++  mode: 'latest' | 'top',
++  since: number | null
++): Pick | null {
++  const rows = sceneImages(sceneId).filter(
++    (r) => r.file_path && !isMemoryPath(r.file_path) && existsSync(r.file_path)
++  )
++  const candidates: Pick[] = []
++  if (mode === 'top') {
++    if (thumbnailPath && !isMemoryPath(thumbnailPath)) {
++      const mtime = mtimeOf(thumbnailPath)
++      if (mtime !== null)
++        candidates.push({
++          file: thumbnailPath,
++          mtime,
++          payload: rows.find((r) => r.file_path === thumbnailPath)?.payload_json ?? null
++        })
++    }
++  } else
++    for (const r of rows) {
++      const mtime = mtimeOf(r.file_path)
++      if (mtime !== null) candidates.push({ file: r.file_path, mtime, payload: r.payload_json })
++    }
++  const ok = candidates.filter((c) => since === null || c.mtime >= since)
++  ok.sort((a, b) => b.mtime - a.mtime)
++  return ok[0] ?? null
++}
++
++const baseName = (p: string): string => p.split(/[\\/]/).pop() ?? p
++
++export interface Cell {
++  scene: string
++  memo: string
++  pick: Pick | null
++}
++
++/** 시트 한 장을 그린다 — 글씨를 다 넣었으면 true */
++export async function drawSheet(cells: Cell[], layout: SheetLayout, out: string): Promise<boolean> {
++  let labels = true
++  const { cols, tile, quality } = layout
++  const rows = Math.ceil(cells.length / cols)
++  const inner = tile - GAP * 2
++  const px = Math.max(11, Math.round(tile * 0.05))
++  const parts: { input: Buffer; left: number; top: number }[] = []
++  for (let i = 0; i < cells.length; i++) {
++    const cell = cells[i]
++    const left = (i % cols) * tile + GAP
++    const top = Math.floor(i / cols) * tile + GAP
++    let picture: Buffer | null = null
++    if (cell.pick)
++      try {
++        // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 그림이 잠긴 채로 남을 수 있다
++        picture = await sharp(readFileSync(cell.pick.file))
++          .resize(inner, inner, { fit: 'contain', background: { ...BG, alpha: 1 } })
++          .flatten({ background: BG })
++          .png()
++          .toBuffer()
++      } catch {
++        picture = null
++      }
++    if (picture) parts.push({ input: picture, left, top })
++    else {
++      parts.push({
++        input: await sharp({
++          create: { width: inner, height: inner, channels: 3, background: EMPTY }
++        })
++          .png()
++          .toBuffer(),
++        left,
++        top
++      })
++      const empty = await labelImage(t('ui.customContactSheetEmpty'), inner, px * 2)
++      if (!empty) labels = false
++      else {
++        const meta = await sharp(empty).metadata()
++        parts.push({
++          input: empty,
++          left: left + Math.max(0, Math.round((inner - (meta.width ?? 0)) / 2)),
++          top: top + Math.max(0, Math.round((inner - (meta.height ?? 0)) / 2))
++        })
++      }
++    }
++    const label = await labelImage(cell.memo ? `${cell.scene} ${cell.memo}` : cell.scene, inner, px)
++    if (label) parts.push({ input: label, left, top })
++    else labels = false
++  }
++  mkdirSync(dirname(out), { recursive: true })
++  const jpg = await sharp({
++    create: { width: cols * tile, height: rows * tile, channels: 3, background: BG }
++  })
++    .composite(parts)
++    .jpeg({ quality, mozjpeg: false })
++    .toBuffer()
++  writeFileSync(out, jpg)
++  return labels
++}
++
++/** 모아보기 요청이면 처리하고 true (결과와 오류는 event에 적는다) */
++export async function runContactSheetRequest(
++  body: Body,
++  event: WatchRequestEvent,
++  requestPath: string
++): Promise<boolean> {
++  if (body.action !== 'contactSheet') return false
++  const name = typeof body.preset === 'string' ? body.preset.trim() : ''
++  if (!name) {
++    event.errors.push(t('ui.customRequestNoPreset'))
++    return true
++  }
++  const presets = listPresets()
++  const preset =
++    presets.find((p) => p.name.trim() === name) ?? presets.find((p) => norm(p.name) === norm(name))
++  if (!preset) {
++    event.errors.push(t('ui.customRequestPresetNotFoundValue', name))
++    return true
++  }
++  const mode = body.pick === 'top' ? 'top' : 'latest'
++  let since: number | null = null
++  if (typeof body.since === 'string' && body.since.trim()) {
++    since = Date.parse(body.since)
++    if (Number.isNaN(since)) {
++      event.errors.push(t('ui.customContactSheetBadSinceValue', body.since))
++      return true
++    }
++  }
++
++  // 넣을 씬 — scenes 목록(그 순서대로) / range / 전체
++  const all = listScenes(preset.id)
++  let chosen: { id: number | null; name: string; memo: string; thumbnailPath: string }[]
++  if (Array.isArray(body.scenes) && body.scenes.length > 0) {
++    chosen = body.scenes
++      .filter((s): s is string | number => typeof s === 'string' || typeof s === 'number')
++      .map((s) => {
++        const wanted = String(s).normalize('NFC').trim()
++        const scene = all.find((x) => x.name.normalize('NFC').trim() === wanted)
++        return scene
++          ? {
++              id: scene.id,
++              name: scene.name,
++              memo: scene.memo ?? '',
++              thumbnailPath: scene.thumbnailPath
++            }
++          : { id: null, name: wanted, memo: '', thumbnailPath: '' }
++      })
++  } else {
++    const range = body.range !== undefined ? parseRange(body.range) : null
++    if (body.range !== undefined && !range) {
++      event.errors.push(t('ui.customContactSheetBadRangeValue', String(body.range)))
++      return true
++    }
++    chosen = all
++      .filter((s) => !range || inRange(s.name, range))
++      .map((s) => ({ id: s.id, name: s.name, memo: s.memo ?? '', thumbnailPath: s.thumbnailPath }))
++  }
++  if (chosen.length === 0) {
++    event.errors.push(t('ui.customContactSheetNoScenes'))
++    return true
++  }
++
++  const layout = sheetLayout(body, chosen.length)
++  const cells: Cell[] = chosen.map((s) => ({
++    scene: s.name,
++    memo: s.memo.replace(/\s+/g, ' ').trim(),
++    pick: s.id === null ? null : pickImage(s.id, s.thumbnailPath, mode, since)
++  }))
++
++  // 저장 자리 — to(상대 경로는 요청 파일 기준) / 씬 폴더의 _모아보기
++  const raw = typeof body.to === 'string' ? body.to.trim() : ''
++  let base = raw
++    ? isAbsolute(raw)
++      ? raw
++      : resolve(dirname(requestPath), raw)
++    : join(
++        scenesRoot(),
++        preset.name.replace(/[/\\:*?"<>|]/g, '_').trim() || '기본',
++        '_모아보기',
++        `${stamp(new Date())}.jpg`
++      )
++  if (!/\.jpe?g$/i.test(base)) base += '.jpg'
++
++  const chunks: Cell[][] = []
++  for (let i = 0; i < cells.length; i += layout.perSheet)
++    chunks.push(cells.slice(i, i + layout.perSheet))
++  const paths = sheetPaths(base, chunks.length)
++  const sheets: string[] = []
++  let labels = true
++  for (let i = 0; i < chunks.length; i++) {
++    try {
++      if (!(await drawSheet(chunks[i], layout, paths[i]))) labels = false
++      sheets.push(paths[i])
++    } catch (e) {
++      event.errors.push(`${paths[i]}: ${e instanceof Error ? e.message : String(e)}`)
++    }
++  }
++
++  const refOn: string[] = []
++  const refUnknown: string[] = []
++  for (const cell of cells) {
++    if (!cell.pick) continue
++    const on = referenceOn(cell.pick.payload)
++    if (on === null) refUnknown.push(cell.scene)
++    else if (on) refOn.push(cell.scene)
++  }
++  const picked = cells.filter((c) => c.pick).length
++  event.contactSheet = {
++    preset: preset.name,
++    pick: mode,
++    sheets,
++    tiles: cells
++      .filter((c) => c.pick)
++      .map((c) => ({
++        scene: c.scene,
++        file: baseName(c.pick!.file),
++        mtime: new Date(c.pick!.mtime).toISOString()
++      })),
++    missing: cells.filter((c) => !c.pick).map((c) => c.scene),
++    refOn,
++    refCheck: picked === 0 || refUnknown.length < picked,
++    ...(refUnknown.length > 0 ? { refUnknown } : {}),
++    // 씬 번호 글씨를 못 넣은 경우에만 (글꼴·글자 그리기 문제)
++    ...(labels ? {} : { labels: false })
++  }
++  return true
++}
 diff --git a/src/main/custom/folder-groups.ts b/src/main/custom/folder-groups.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..9278b81aaebcfa577a6b52c06b457b0c1cca9605
@@ -2876,10 +3285,10 @@ index 0000000000000000000000000000000000000000..2583cc068dadccbfdcaae6e57d333cfe
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..dbaf54ad46d72fac754b009bba9fdcde91a7ef30
+index 0000000000000000000000000000000000000000..b76d2ed495a42950fcdeadc0c452c3fd28d9cc4c
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,447 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
 +import { WATCH_AUTOGEN_KEY } from '../../shared/custom-watch'
@@ -2891,6 +3300,7 @@ index 0000000000000000000000000000000000000000..dbaf54ad46d72fac754b009bba9fdcde
 +import { parseFragmentRequest, runFragmentRequest } from './fragment-request'
 +import { runSceneRequest } from './scene-request'
 +import { runCensorRequest } from './censor-request'
++import { runContactSheetRequest } from './contact-sheet'
 +import sharp from '../sharp'
 +
 +/**
@@ -3248,7 +3658,9 @@ index 0000000000000000000000000000000000000000..dbaf54ad46d72fac754b009bba9fdcde
 +  let censorRequest = false
 +  if (body && typeof body !== 'string' && fragments === null && !sorting && !sceneRequest) {
 +    try {
-+      censorRequest = await runCensorRequest(body, event, path)
++      censorRequest =
++        (await runCensorRequest(body, event, path)) ||
++        (await runContactSheetRequest(body, event, path))
 +    } catch (e) {
 +      censorRequest = true
 +      event.errors.push(e instanceof Error ? e.message : String(e))
@@ -3309,6 +3721,8 @@ index 0000000000000000000000000000000000000000..dbaf54ad46d72fac754b009bba9fdcde
 +      JSON.stringify(
 +        {
 +          ...event,
++          // 모아보기 결과는 맨 위에도 둔다 (sheets · tiles · missing · refOn · refCheck)
++          ...(event.contactSheet ?? {}),
 +          ...(fragmentItems ? { fragmentItems } : {}),
 +          finishedAt: new Date().toISOString()
 +        },
@@ -13496,10 +13910,10 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..ee48154baa4585925a17c79ca5e7b47ab8d542a3 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..9f894c36ea3da4bbdc7b22f86177e70be0dde58c 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
-@@ -180,6 +180,295 @@ export const EN = {
+@@ -180,6 +180,299 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -13623,7 +14037,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..ee48154baa4585925a17c79ca5e7b47a
 +    'No default cover set folder. Choose one with Save cover set in the scene list, or put a "to" folder in the request.',
 +  'ui.customRequestBadJson': 'The request file is not valid JSON',
 +  'ui.customRequestUnknownAction':
-+    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel" or "autoCensor")',
++    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor" or "contactSheet")',
 +  'ui.customRequestNoPreset': 'The request names no preset',
 +  'ui.customRequestNoScenes': 'The request has no scene list',
 +  'ui.customRequestSceneNotFoundValue': '{0}: scene not found',
@@ -13715,6 +14129,10 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..ee48154baa4585925a17c79ca5e7b47a
 +  'ui.customAutoCensorPendingCountValue': 'Unchecked {0}',
 +  'ui.customAutoCensorShowOnlyValue':
 +    'Show only scenes with unchecked auto paint ({0}) — review mode steps through them only',
++  'ui.customContactSheetEmpty': 'None',
++  'ui.customContactSheetNoScenes': 'No scenes to put on the sheet',
++  'ui.customContactSheetBadRangeValue': 'Invalid range: {0} (e.g. 101-250)',
++  'ui.customContactSheetBadSinceValue': 'Cannot read the since time: {0}',
 +  'ui.customAutoCensorBadModelValue': 'This model cannot be used for auto censor (output {0})',
 +  'ui.customAutoCensorNoModelFileValue': 'Model file (.onnx) not found: {0}',
 +  'ui.customAutoCensorNoModel': 'Choose the auto censor model file (.onnx) first',
@@ -13795,7 +14213,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..ee48154baa4585925a17c79ca5e7b47a
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +608,7 @@ export const EN = {
+@@ -319,6 +612,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -13804,10 +14222,10 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..ee48154baa4585925a17c79ca5e7b47a
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..6d7cd8cfdf1c1ef13859a3eee3e2a7e5e61bccbe 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..fa2ca3566a8c756030a02d1fce00f04e1e2c6d15 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
-@@ -178,6 +178,289 @@ export const KO = {
+@@ -178,6 +178,293 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -13928,7 +14346,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..6d7cd8cfdf1c1ef13859a3eee3e2a7e5
 +    '대표 세트 기본 폴더가 정해져 있지 않습니다. 씬 목록의 대표 세트 받기로 먼저 고르거나 요청에 "to" 폴더를 적어 주세요.',
 +  'ui.customRequestBadJson': '요청 파일을 읽을 수 없습니다 (JSON 형식이 아님)',
 +  'ui.customRequestUnknownAction':
-+    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor" 중 하나)',
++    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor", "contactSheet" 중 하나)',
 +  'ui.customRequestNoPreset': '요청에 프리셋 이름이 없습니다',
 +  'ui.customRequestNoScenes': '요청에 씬 목록이 없습니다',
 +  'ui.customRequestSceneNotFoundValue': '{0}: 씬을 찾을 수 없습니다',
@@ -14019,6 +14437,10 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..6d7cd8cfdf1c1ef13859a3eee3e2a7e5
 +  'ui.customAutoCensorPendingCountValue': '확인 전 {0}',
 +  'ui.customAutoCensorShowOnlyValue':
 +    '딸깍 자동칠 중 확인 전인 씬만 보기 ({0}) — 검수 모드도 그 씬들만 넘깁니다',
++  'ui.customContactSheetEmpty': '없음',
++  'ui.customContactSheetNoScenes': '모아볼 씬이 없습니다',
++  'ui.customContactSheetBadRangeValue': 'range 형식이 틀렸습니다: {0} (예: 101-250)',
++  'ui.customContactSheetBadSinceValue': 'since 시각을 읽을 수 없습니다: {0}',
 +  'ui.customAutoCensorBadModelValue': '딸깍에 쓸 수 없는 모델입니다 (출력 {0})',
 +  'ui.customAutoCensorNoModelFileValue': '모델 파일(.onnx)을 찾을 수 없습니다: {0}',
 +  'ui.customAutoCensorNoModel': '딸깍 모델 파일(.onnx)을 먼저 골라 주세요',
@@ -14097,7 +14519,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..6d7cd8cfdf1c1ef13859a3eee3e2a7e5
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +596,7 @@ export const KO = {
+@@ -313,6 +600,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -14106,10 +14528,10 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..6d7cd8cfdf1c1ef13859a3eee3e2a7e5
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..6074d428588ef8291fdaba0b792549a6d1a407bd 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..a4b60cc76e8d9ee02b3dc8ccfc347a0098b139f5 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
-@@ -176,6 +176,277 @@ export const ZH_CN = {
+@@ -176,6 +176,281 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -14227,7 +14649,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..6074d428588ef8291fdaba0b792549a6
 +    '尚未设置封面集默认文件夹。请先在场景列表中用“保存封面集”选择，或在请求中填写 "to" 文件夹。',
 +  'ui.customRequestBadJson': '请求文件不是有效的 JSON',
 +  'ui.customRequestUnknownAction':
-+    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes"、"renameScenes"、"censorModel" 或 "autoCensor"）',
++    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes"、"renameScenes"、"censorModel"、"autoCensor" 或 "contactSheet"）',
 +  'ui.customRequestNoPreset': '请求中没有预设名称',
 +  'ui.customRequestNoScenes': '请求中没有场景列表',
 +  'ui.customRequestSceneNotFoundValue': '{0}：找不到场景',
@@ -14310,6 +14732,10 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..6074d428588ef8291fdaba0b792549a6
 +  'ui.customAutoCensorPendingCountValue': '未确认 {0}',
 +  'ui.customAutoCensorShowOnlyValue':
 +    '只显示自动涂色未确认的场景（{0}）— 检查模式也只在这些场景间切换',
++  'ui.customContactSheetEmpty': '无',
++  'ui.customContactSheetNoScenes': '没有可汇总的场景',
++  'ui.customContactSheetBadRangeValue': 'range 格式错误：{0}（例：101-250）',
++  'ui.customContactSheetBadSinceValue': '无法读取 since 时间：{0}',
 +  'ui.customAutoCensorBadModelValue': '此模型不能用于一键打码（输出 {0}）',
 +  'ui.customAutoCensorNoModelFileValue': '找不到模型文件 (.onnx)：{0}',
 +  'ui.customAutoCensorNoModel': '请先选择一键打码模型文件 (.onnx)',
@@ -14387,7 +14813,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..6074d428588ef8291fdaba0b792549a6
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +581,7 @@ export const ZH_CN = {
+@@ -310,6 +585,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -14396,7 +14822,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..6074d428588ef8291fdaba0b792549a6
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a0817e39c206 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..86155fd6733a12eae6f27de7e788f4c17ceae6d5 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -135,12 +135,45 @@ export interface QueueItem {
@@ -14497,7 +14923,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +566,258 @@ export interface RecoverableBackup {
+@@ -502,7 +566,277 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -14705,6 +15131,25 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
 +  censorModel?: string
 +  /** `"action": "autoCensor"` 요청으로 돌린 전체 딸깍 결과 */
 +  autoCensor?: AutoCensorSummary
++  /** `"action": "contactSheet"` 요청으로 만든 모아보기 */
++  contactSheet?: {
++    preset: string
++    pick: 'latest' | 'top'
++    /** 만든 jpg 경로 */
++    sheets: string[]
++    /** 칸마다 실제로 넣은 그림 */
++    tiles: { scene: string; file: string; mtime: string }[]
++    /** 그림이 없는 씬 (회색 칸) */
++    missing: string[]
++    /** 레퍼런스(director_reference_descriptions)를 켜고 뽑은 그림의 씬 */
++    refOn: string[]
++    /** 레퍼런스 여부를 읽었는지 — 넣은 그림의 보낸 요청을 하나도 못 읽으면 false */
++    refCheck: boolean
++    /** 보낸 요청을 못 읽은 씬 */
++    refUnknown?: string[]
++    /** 씬 번호 글씨를 못 넣었으면 false */
++    labels?: false
++  }
 +  /** `"action": "fragments"` 요청의 결과 — 조각 내용 자체는 결과 파일의 fragmentItems에만 담는다 */
 +  fragments?: FragmentRequestOutcome
 +}
@@ -14756,7 +15201,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +943,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +962,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -14781,7 +15226,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +1000,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +1019,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -14791,7 +15236,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -797,6 +1131,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1150,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -14801,7 +15246,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1168,70 @@ export interface IpcInvokeMap {
+@@ -831,14 +1187,70 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -14874,7 +15319,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1336,13 @@ export interface IpcEventMap {
+@@ -943,6 +1355,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -14888,7 +15333,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..0421be03e1637089646a9d254bc9a081
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1359,14 @@ export interface IpcEventMap {
+@@ -959,6 +1378,14 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -16454,6 +16899,244 @@ index 0000000000000000000000000000000000000000..1178c9cc6d87f7c8ef9385bd4e491cd5
 +    expect(container.querySelector('webview')).not.toBeNull()
 +    await act(async () => vi.advanceTimersByTime(31 * 60_000)) // 오래 안 열면 내린다
 +    expect(container.querySelector('webview')).toBeNull()
++  })
++})
+diff --git a/tests/custom-contact-sheet.integration.ts b/tests/custom-contact-sheet.integration.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fca456f2fecf16edcbccc249b22fb02c0070463f
+--- /dev/null
++++ b/tests/custom-contact-sheet.integration.ts
+@@ -0,0 +1,232 @@
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs'
++import { tmpdir } from 'os'
++import { join } from 'path'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import {
++  inRange,
++  parseRange,
++  referenceOn,
++  sheetLayout,
++  sheetPaths
++} from '../src/main/custom/contact-sheet'
++import { runWatchRequest } from '../src/main/custom/top-set'
++import { closeDb, getDb, initDb } from '../src/main/db'
++import { createPreset, createScene, setSceneMemo } from '../src/main/scenes/repo'
++import sharp from '../src/main/sharp'
++
++// [custom] 모아보기 요청: 씬 그림을 jpg 한 장(또는 여러 장)으로 모으고, 쓴 그림·빈 씬·레퍼런스 켠 씬을 적는다
++const environment = vi.hoisted(() => ({ directory: '' }))
++vi.mock('electron', () => ({
++  app: { getPath: () => environment.directory, getLocale: () => 'ko' },
++  BrowserWindow: { getFocusedWindow: () => null, getAllWindows: () => [] },
++  dialog: {},
++  shell: { trashItem: async () => undefined }
++}))
++
++beforeEach(() => {
++  environment.directory = mkdtempSync(join(tmpdir(), 'nais3-custom-sheet-'))
++  initDb()
++})
++afterEach(() => {
++  closeDb()
++  rmSync(environment.directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
++})
++
++const T0 = Date.parse('2026-12-11T05:00:00Z')
++
++async function picture(color: [number, number, number]): Promise<Buffer> {
++  return sharp({
++    create: {
++      width: 64,
++      height: 96,
++      channels: 3,
++      background: { r: color[0], g: color[1], b: color[2] }
++    }
++  })
++    .webp({ lossless: true })
++    .toBuffer()
++}
++
++/** 씬 그림 하나 — at = 파일 수정 시각, ref = 레퍼런스를 켜고 뽑음 */
++async function image(
++  scene: number,
++  file: string,
++  at: number,
++  opts: { ref?: boolean; color?: [number, number, number]; payload?: boolean } = {}
++): Promise<string> {
++  const dir = join(environment.directory, 'scenes', String(scene))
++  mkdirSync(dir, { recursive: true })
++  const path = join(dir, file)
++  writeFileSync(path, await picture(opts.color ?? [200, 50, 50]))
++  utimesSync(path, new Date(at), new Date(at))
++  const payload =
++    opts.payload === false
++      ? 'not json'
++      : JSON.stringify({
++          input: 'x',
++          parameters: opts.ref
++            ? {
++                director_reference_descriptions: [
++                  { caption: { base_caption: 'character', char_captions: [] } }
++                ]
++              }
++            : { director_reference_descriptions: null }
++        })
++  getDb()
++    .prepare(
++      `INSERT INTO images (file_path, payload_json, kind, seed, scene_id, favorite, created_at)
++       VALUES (?, ?, 'scene', 1, ?, 0, '2026-12-11 10:00:00')`
++    )
++    .run(path, payload, scene)
++  return path
++}
++
++const watch = (): string => {
++  const dir = join(environment.directory, 'watch')
++  mkdirSync(dir, { recursive: true })
++  return dir
++}
++const request = (name: string, body: unknown): string => {
++  writeFileSync(join(watch(), name), JSON.stringify(body))
++  return name
++}
++const result = (name: string): Record<string, unknown> =>
++  JSON.parse(readFileSync(join(watch(), name.replace('.request.json', '.result.json')), 'utf-8'))
++
++describe('custom: contact sheet helpers', () => {
++  it('reads ranges, layout limits, sheet names and the reference flag', () => {
++    expect(parseRange('101-250')).toEqual([101, 250])
++    expect(parseRange('250~101')).toEqual([101, 250])
++    expect(parseRange('904')).toEqual([904, 904])
++    expect(parseRange('x')).toBeNull()
++    expect(inRange('904b', [901, 905])).toBe(true)
++    expect(inRange('메모', [1, 9999])).toBe(false)
++    expect(sheetLayout({})).toEqual({ cols: 5, tile: 288, perSheet: 20, quality: 80 })
++    // 4열 × 10행이면 긴 변 1600을 넘지 않게 칸을 줄인다
++    expect(sheetLayout({ cols: 4, perSheet: 40, tile: 288 }).tile).toBe(160)
++    // 씬이 4개뿐이면 한 줄 — 줄일 필요 없음
++    expect(sheetLayout({ cols: 4, perSheet: 40, tile: 288 }, 4).tile).toBe(288)
++    expect(sheetPaths('a/b.jpg', 1)).toEqual(['a/b.jpg'])
++    expect(sheetPaths('a/b.jpg', 2)).toEqual(['a/b_1.jpg', 'a/b_2.jpg'])
++    expect(referenceOn('{"parameters":{"director_reference_descriptions":[{}]}}')).toBe(true)
++    expect(referenceOn('{"parameters":{"director_reference_descriptions":null}}')).toBe(false)
++    expect(referenceOn('{"parameters":{}}')).toBe(false)
++    expect(referenceOn(null)).toBeNull()
++  })
++})
++
++describe('custom: contact sheet request', () => {
++  it('puts the latest picture of each scene on a sheet and reports missing and reference scenes', async () => {
++    const preset = createPreset('주루마블_3P시험_1')
++    const s901 = createScene(preset, '901')
++    const s902 = createScene(preset, '902')
++    createScene(preset, '903')
++    const s904b = createScene(preset, '904b')
++    setSceneMemo(s901, '서진 건배 컷 아주 긴 메모가 들어가면 잘린다')
++    await image(s901, '901.webp', T0)
++    await image(s901, '901_2.webp', T0 + 60_000, { color: [50, 200, 50] })
++    await image(s902, '902.webp', T0, { ref: true })
++    await image(s904b, '904b.webp', T0, { payload: false })
++    const to = join(environment.directory, 'out', 'sheet.jpg')
++    const file = request('s.request.json', {
++      action: 'contactSheet',
++      preset: '주루마블_3P시험_1',
++      range: '901-905',
++      cols: 2,
++      tile: 200,
++      to
++    })
++    const event = await runWatchRequest(watch(), file)
++    expect(event.errors).toEqual([])
++    expect(event.ok).toBe(true)
++    const r = result(file)
++    expect(r.sheets).toEqual([to])
++    expect((r.tiles as { scene: string; file: string }[]).map((x) => [x.scene, x.file])).toEqual([
++      ['901', '901_2.webp'],
++      ['902', '902.webp'],
++      ['904b', '904b.webp']
++    ])
++    expect(r.missing).toEqual(['903'])
++    expect(r.refOn).toEqual(['902'])
++    expect(r.refCheck).toBe(true)
++    expect(r.refUnknown).toEqual(['904b'])
++    const meta = await sharp(readFileSync(to)).metadata()
++    expect([meta.format, meta.width, meta.height]).toEqual(['jpeg', 400, 400])
++    // 왼쪽 위 칸: 초록(최신 그림) + 검은 띠
++    const { data } = await sharp(readFileSync(to)).raw().toBuffer({ resolveWithObject: true })
++    const px = (x: number, y: number): number[] =>
++      Array.from(data.subarray((y * 400 + x) * 3, (y * 400 + x) * 3 + 3))
++    const centre = px(100, 120)
++    expect(centre[1]).toBeGreaterThan(150)
++    expect(centre[0]).toBeLessThan(100)
++    expect(Math.max(...px(4, 4))).toBeLessThan(80)
++    // 씬 번호 글씨 — Windows(sharp 네이티브)는 글자를 그린다. Linux Electron(wasm)은 글자 그리기가 없어 labels: false
++    if (process.platform === 'win32') {
++      expect(r.labels).toBeUndefined()
++      let white = 0
++      for (let y = 2; y < 24; y++)
++        for (let x = 2; x < 120; x++) if (Math.min(...px(x, y)) > 200) white++
++      expect(white).toBeGreaterThan(10)
++    } else if (r.labels === false) expect(Math.max(...px(4, 4))).toBeLessThan(80)
++    // 그림이 없는 칸(903 = 세 번째)은 회색
++    const grey = px(30, 300)
++    expect(Math.abs(grey[0] - 85)).toBeLessThan(20)
++  })
++
++  it('keeps the given scene order, uses the cover with pick top, filters by since and splits sheets', async () => {
++    const preset = createPreset('순서')
++    const a = createScene(preset, '1')
++    const b = createScene(preset, '2')
++    const c = createScene(preset, '3')
++    await image(a, '1.webp', T0)
++    await image(b, '2.webp', T0 + 120_000)
++    await image(c, '3.webp', T0 + 120_000)
++    await image(c, '3_2.webp', T0 + 240_000)
++    const to = join(environment.directory, 'out', 'p.jpg')
++    const file = request('o.request.json', {
++      action: 'contactSheet',
++      preset: '순서',
++      scenes: ['3', '1', '없는씬', '2'],
++      since: new Date(T0 + 60_000).toISOString(),
++      perSheet: 3,
++      to
++    })
++    await runWatchRequest(watch(), file)
++    const r = result(file)
++    expect(r.sheets).toEqual([
++      join(environment.directory, 'out', 'p_1.jpg'),
++      join(environment.directory, 'out', 'p_2.jpg')
++    ])
++    expect((r.tiles as { scene: string; file: string }[]).map((x) => [x.scene, x.file])).toEqual([
++      ['3', '3_2.webp'],
++      ['2', '2.webp']
++    ])
++    expect(r.missing).toEqual(['1', '없는씬'])
++
++    // pick top = 대표 그림 (가장 먼저 저장한 그림이 아닌, 씬의 대표)
++    const top = request('t.request.json', {
++      action: 'contactSheet',
++      preset: '순서',
++      scenes: ['3'],
++      pick: 'top',
++      to
++    })
++    await runWatchRequest(watch(), top)
++    expect((result(top).tiles as { file: string }[])[0].file).toMatch(/^3(_2)?\.webp$/)
++  })
++
++  it('reports a missing preset, a bad range and a bad time', async () => {
++    createPreset('있음')
++    const cases: [string, unknown][] = [
++      ['a.request.json', { action: 'contactSheet', preset: '없음' }],
++      ['b.request.json', { action: 'contactSheet', preset: '있음', range: 'abc' }],
++      ['c.request.json', { action: 'contactSheet', preset: '있음', since: 'yesterday' }],
++      ['d.request.json', { action: 'contactSheet', preset: '있음' }]
++    ]
++    for (const [name, body] of cases) {
++      const event = await runWatchRequest(watch(), request(name, body))
++      expect(event.ok).toBe(false)
++      expect(event.errors).toHaveLength(1)
++    }
 +  })
 +})
 diff --git a/tests/custom-folder-groups.integration.ts b/tests/custom-folder-groups.integration.ts
