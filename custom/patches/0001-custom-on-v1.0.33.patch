@@ -3142,16 +3142,16 @@ index 0000000000000000000000000000000000000000..ffb7d9c7be3d44c6eb41a2f1f04f68d3
 +}
 diff --git a/src/main/custom/scene-i2i.ts b/src/main/custom/scene-i2i.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d78113ecc6e8d0b1782426301c4821d6e299b6d
+index 0000000000000000000000000000000000000000..f0922a347f62798858fdfd3911e681f5ecb04847
 --- /dev/null
 +++ b/src/main/custom/scene-i2i.ts
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,169 @@
 +import { existsSync, readFileSync } from 'fs'
 +import { isAbsolute } from 'path'
 +import type { GenerationRequest, SceneImg2Img } from '../../shared/types'
 +import { t } from '../i18n'
 +import { isMemoryPath } from '../images/storage'
-+import { getScene, getSceneImg2Img, sceneCoverByName } from '../scenes/repo'
++import { getScene, getSceneCharacters, getSceneImg2Img, sceneCoverByName } from '../scenes/repo'
 +import sharp from '../sharp'
 +
 +/**
@@ -3216,37 +3216,103 @@ index 0000000000000000000000000000000000000000..8d78113ecc6e8d0b1782426301c4821d
 +  }
 +}
 +
-+/** 씬 요청에 i2i 원본을 싣는다 — 씬에 i2i 설정이 없거나 이미 원본이 있으면 그대로 */
++/** 씬 요청에 i2i 원본을 싣는 결과 — warning: 뽑기는 하지만 알려 둘 것 */
++export interface SceneI2iResult {
++  request: GenerationRequest
++  warning?: string
++}
++
++/** 그림 파일을 PNG로 — keepAlpha면 투명을 살리고, 아니면 흰 바탕에 깐다 */
++async function pngOf(
++  file: string,
++  keepAlpha: boolean
++): Promise<{ data: Buffer; info: { width: number; height: number } }> {
++  // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 그림이 잠긴 채로 남을 수 있다
++  const img = sharp(readFileSync(file))
++  return (keepAlpha ? img : img.flatten({ background: '#ffffff' }))
++    .png()
++    .toBuffer({ resolveWithObject: true })
++}
++
++/**
++ * 씬 요청에 i2i 원본을 싣는다 — 씬에 i2i 설정이 없거나 이미 원본이 있으면 그대로.
++ * mask가 있으면 인페인트(흰색 = 다시 그릴 곳). 마스크 크기가 원본과 다르면 원본 크기로 늘리고 warning.
++ * 투명 배경 씬은 원본의 투명을 살려 보낸다.
++ */
 +export async function withSceneImg2Img(
 +  request: GenerationRequest,
 +  queueState: SceneQueueState,
 +  signal?: AbortSignal
-+): Promise<GenerationRequest> {
-+  if (request.sceneId === undefined || request.source) return request
++): Promise<SceneI2iResult> {
++  if (request.sceneId === undefined || request.source) return { request }
 +  const config = getSceneImg2Img(request.sceneId)
-+  if (!config) return request
++  if (!config) return { request }
 +  const scene = getScene(request.sceneId)
-+  if (!scene) return request
++  if (!scene) return { request }
 +  const file = await resolveI2iFile(scene.presetId, config, queueState, signal)
 +  let png: { data: Buffer; info: { width: number; height: number } }
 +  try {
-+    // 파일을 읽어 넘긴다 — 경로로 열면 Windows에서 그림이 잠긴 채로 남을 수 있다
-+    png = await sharp(readFileSync(file))
-+      .flatten({ background: '#ffffff' })
-+      .png()
-+      .toBuffer({ resolveWithObject: true })
++    png = await pngOf(file, Boolean(scene.transparent))
 +  } catch {
 +    throw new Error(t('ui.customSceneI2iBadImageValue', file))
 +  }
++  let maskBase64: string | undefined
++  let warning: string | undefined
++  if (config.mask) {
++    if (!existsSync(config.mask))
++      throw new Error(t('ui.customSceneI2iMaskMissingValue', config.mask))
++    let mask: { data: Buffer; info: { width: number; height: number } }
++    try {
++      mask = await pngOf(config.mask, false)
++    } catch {
++      throw new Error(t('ui.customSceneI2iBadMaskValue', config.mask))
++    }
++    if (mask.info.width !== png.info.width || mask.info.height !== png.info.height) {
++      warning = t(
++        'ui.customSceneI2iMaskResizedValue',
++        `${mask.info.width}×${mask.info.height}`,
++        `${png.info.width}×${png.info.height}`
++      )
++      mask = await sharp(mask.data)
++        .resize(png.info.width, png.info.height, { fit: 'fill' })
++        .png()
++        .toBuffer({ resolveWithObject: true })
++    }
++    maskBase64 = mask.data.toString('base64')
++  }
++  return {
++    request: {
++      ...request,
++      width: png.info.width,
++      height: png.info.height,
++      source: {
++        imageBase64: png.data.toString('base64'),
++        strength: config.strength,
++        noise: config.noise,
++        ...(maskBase64 ? { maskBase64 } : {})
++      }
++    },
++    ...(warning ? { warning } : {})
++  }
++}
++
++/**
++ * [custom] 씬별 캐릭터 프롬프트 — 씬에 인물을 넣어 두었으면 사이드바 캐릭터 대신 그 인물들로 보낸다.
++ * 위치(x·y)가 있는 인물이 하나라도 있으면 위치 지정(use_coords), 위치 없는 인물은 가운데.
++ */
++export function withSceneCharacters(request: GenerationRequest): GenerationRequest {
++  if (request.sceneId === undefined) return request
++  const chars = getSceneCharacters(request.sceneId)
++  if (chars.length === 0) return request
 +  return {
 +    ...request,
-+    width: png.info.width,
-+    height: png.info.height,
-+    source: {
-+      imageBase64: png.data.toString('base64'),
-+      strength: config.strength,
-+      noise: config.noise
-+    }
++    characterPrompts: chars.map((c) => ({
++      prompt: c.prompt,
++      negativePrompt: c.negativePrompt,
++      enabled: true,
++      ...(c.x !== undefined && c.y !== undefined ? { center: { x: c.x, y: c.y } } : {})
++    })),
++    useCoords: chars.some((c) => c.x !== undefined && c.y !== undefined)
 +  }
 +}
 diff --git a/src/main/custom/scene-request.ts b/src/main/custom/scene-request.ts
@@ -4257,7 +4323,7 @@ index 80c405dfd3ac1ab2e960e47fac7a1bd2cb4a1647..ce2cca38fdbcfb7215f694d1e485bfd8
    }
  }
 diff --git a/src/main/index.ts b/src/main/index.ts
-index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c37791e19a158 100644
+index 7e02c46492ba14bc70eed22d1170156fbef9ba83..3c6dd826dcbb7876d918049acbc6bb3498e76a42 100644
 --- a/src/main/index.ts
 +++ b/src/main/index.ts
 @@ -38,7 +38,11 @@ import { localPromptMetadata } from './nai/payload'
@@ -4266,7 +4332,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
  import { GenerationQueue } from './queue/generation-queue'
 -import { getPresetName, getScene } from './scenes/repo'
 +import { laneSelection, parallelLanes, parallelTarget, refreshLaneBalance } from './custom/parallel'
-+import { withSceneImg2Img } from './custom/scene-i2i'
++import { withSceneCharacters, withSceneImg2Img } from './custom/scene-i2i'
 +import { guardClaudeChatGuest } from './custom/claude-chat'
 +import { withFragmentNegatives } from './custom/fragment-negatives'
 +import { getPresetName, getScene, isSceneReferencesOff, isSceneTransparent } from './scenes/repo'
@@ -4281,7 +4347,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
      webContents.setWindowOpenHandler(({ url }) => {
        // 같은 뷰에서 열 수 있는 링크는 그대로, window.open류는 현재 뷰에서 로드
        if (url.startsWith('http')) void webContents.loadURL(url)
-@@ -195,12 +200,16 @@ const startup = app.whenReady().then(async () => {
+@@ -195,12 +200,23 @@ const startup = app.whenReady().then(async () => {
    }
  
    // 생성 파이프라인: 큐 → 조각/와일드카드 치환 → 바이브/캐릭레퍼 준비 → 스트리밍 생성 → 저장
@@ -4289,7 +4355,14 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
 -    const selection = await previewNaiAccountForGeneration(requestUsesV5Usage(rawRequest))
 +  const queue = new GenerationQueue(async (rawRequest, id, signal, laneAccountId) => {
 +    // [custom] 씬별 i2i — 원본 그림을 실은 요청 (Anlas 계산도 i2i 기준). 씬 id는 계속 rawRequest에서 읽는다
-+    const sceneRequest = await withSceneImg2Img(rawRequest, (sid) => queue.sceneState(sid), signal)
++    // [custom] 씬별 인물 — 넣어 둔 씬은 사이드바 캐릭터 대신 그 인물들로
++    const sceneI2i = await withSceneImg2Img(
++      withSceneCharacters(rawRequest),
++      (sid) => queue.sceneState(sid),
++      signal
++    )
++    const sceneRequest = sceneI2i.request
++    if (sceneI2i.warning) queue.setWarning(id, sceneI2i.warning)
 +    const selection = laneAccountId
 +      ? await laneSelection(laneAccountId, sceneRequest) // [custom] 동시 생성: 정해진 계정 (못 뽑으면 쉼)
 +      : await previewNaiAccountForGeneration(requestUsesV5Usage(sceneRequest))
@@ -4301,7 +4374,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
      commitNaiAccountSelection(selection)
      const token = selection.account.token
      if (selection.rotated) {
-@@ -221,7 +230,11 @@ const startup = app.whenReady().then(async () => {
+@@ -221,7 +237,11 @@ const startup = app.whenReady().then(async () => {
      // 배치 항목마다 여기서 치환 — 매 장 다른 와일드카드 결과가 나온다.
      // 주석 제거가 반드시 먼저 — 주석 줄이 조각을 소모하거나(순차 카운터),
      // 와일드카드 처리의 재조립이 개행을 지워 주석 범위가 전체로 번지는 것 방지 (NAIS2와 동일 순서)
@@ -4314,7 +4387,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
  
      // 바이브/캐릭레퍼 준비 — 요청이 id를 지정하면(출연 예약) 그것으로, 아니면 DB enabled 항목
      // (바이브는 필요 시 인코딩 — 2 Anlas, 캐시됨)
-@@ -237,9 +250,13 @@ const startup = app.whenReady().then(async () => {
+@@ -237,9 +257,13 @@ const startup = app.whenReady().then(async () => {
        hasMask && !request.model.includes('inpainting')
          ? inpaintingModelFor(request.model)
          : request.model
@@ -4331,7 +4404,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
  
      let source = request.source
      // i2i/인페인트: 소스 해상도를 유효 NAI 해상도(64 배수·픽셀 상한)로 스냅하고 이미지를 맞춰 리사이즈.
-@@ -342,12 +359,15 @@ const startup = app.whenReady().then(async () => {
+@@ -342,12 +366,15 @@ const startup = app.whenReady().then(async () => {
        broadcast('scenes:changed', { sceneId: saved.sceneId, filePath: saved.filePath })
  
      // 생성 후 잔액 갱신 (실사용량 추적의 진실 공급원) — 실패해도 생성 흐름엔 영향 없음
@@ -4353,7 +4426,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
  
      return saved.filePath
    })
-@@ -356,6 +376,7 @@ const startup = app.whenReady().then(async () => {
+@@ -356,6 +383,7 @@ const startup = app.whenReady().then(async () => {
    const savedDelay = Number(getSetting('gen_delay_ms'))
    const savedDelayMinus = Number(getSetting('gen_delay_minus_ms'))
    const savedDelayPlus = Number(getSetting('gen_delay_plus_ms'))
@@ -4362,10 +4435,10 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..fceeaa100739f1cb1c8f9a63317c3779
      enabled: getSetting('gen_delay_random_enabled') === '1',
      minusMs: Number.isFinite(savedDelayMinus) ? savedDelayMinus : 0,
 diff --git a/src/main/ipc.ts b/src/main/ipc.ts
-index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183cfc4adff 100644
+index a4f58395a2cae0e254fedaed86ad518faf584339..85ff59202c05ad86b712fe5f03f0d48c526634ff 100644
 --- a/src/main/ipc.ts
 +++ b/src/main/ipc.ts
-@@ -107,6 +107,12 @@ import {
+@@ -107,6 +107,13 @@ import {
    getPresetName,
    updateScene,
    duplicateScene,
@@ -4374,11 +4447,12 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
 +  getSceneBase,
 +  setSceneMemo,
 +  setSceneReferencesOff,
++  setSceneCharacters,
 +  setSceneTransparent,
    deleteScene,
    reorderScenes,
    setReserveAll,
-@@ -129,6 +135,53 @@ import {
+@@ -129,6 +136,53 @@ import {
    importScenesJson,
    exportZip
  } from './scenes/repo'
@@ -4432,7 +4506,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
  import {
    listPromptPresets,
    createPromptPreset,
-@@ -188,7 +241,7 @@ import {
+@@ -188,7 +242,7 @@ import {
    scenesRoot
  } from './images/storage'
  import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'fs'
@@ -4441,7 +4515,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
  import sharp from './sharp'
  import { verifyToken } from './nai/client'
  import { t } from './i18n'
-@@ -320,6 +373,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -320,6 +374,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        reason: 'added',
        label: account.label
      })
@@ -4449,7 +4523,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
      return { ...result, accountId: account.id, label: account.label }
    })
    handle('nai:setActiveAccount', async ({ id }) => {
-@@ -350,6 +404,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -350,6 +405,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        () => {
          const activeId = deleteNaiAccount(id)
          broadcast('nai:accountChanged', { accountId: activeId, reason: 'deleted' })
@@ -4457,7 +4531,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
          return { activeId, locked: false, lockReason: null }
        },
        (lockReason) => ({ activeId: null, locked: true, lockReason })
-@@ -556,9 +611,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -556,9 +612,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
      }, 600)
      return { restarting: true as const }
    })
@@ -4473,7 +4547,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
    handle('scenes:update', ({ id, patch }) => {
      updateScene(id, patch)
    })
-@@ -566,6 +625,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -566,6 +626,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    handle('scenes:delete', ({ id }) => {
      deleteScene(id)
    })
@@ -4486,7 +4560,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
    handle('scenes:reorder', ({ ids }) => {
      reorderScenes(ids)
    })
-@@ -645,7 +710,152 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -645,7 +711,155 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
  
    handle('scenes:exportJson', async ({ presetId }) => ({ saved: await exportScenesJson(presetId) }))
    handle('scenes:importJson', ({ presetId }) => importScenesJson(presetId))
@@ -4567,6 +4641,9 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
 +  handle('custom:sceneTransparent', ({ id, on }) => {
 +    setSceneTransparent(id, on)
 +  })
++  handle('custom:sceneCharacters', ({ id, characters }) => {
++    setSceneCharacters(id, characters)
++  })
 +  // [custom] 검수 모드의 검열(흰칠) — 원본은 두고 칠한 그림을 같은 씬에 저장, 콕 찍기는 모양 따기 모델
 +  const samDeps = {
 +    dir: join(app.getPath('userData'), 'custom-models'),
@@ -4639,7 +4716,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
  
    handle('settings:get', ({ key }) => ({ value: getSetting(key) }))
    handle('settings:set', ({ key, value }) => {
-@@ -731,19 +941,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -731,19 +945,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
      if (isUnderImagesRoot(filePath)) shell.showItemInFolder(filePath)
    })
  
@@ -4680,7 +4757,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..032df4787cdf4c9a3c1ca75acec0e183
      else copyFileSync(filePath, result.filePath)
      return { saved: true }
    })
-@@ -1125,6 +1352,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -1125,6 +1356,13 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    })
  
    bindSceneReservationRecovery(ctx.queue, () => broadcast('scenes:reservationsChanged', {}))
@@ -4732,7 +4809,7 @@ index 9433dfb9a60c3b3e22ea8ca68f8755c45fec72f8..312514c8d427e23b806296d804162ce1
      {
        model,
 diff --git a/src/main/queue/generation-queue.ts b/src/main/queue/generation-queue.ts
-index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..4a33cb396e5680217ff065ecc0acf14887c15373 100644
+index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..808fe33911298616ff10672710edf3694cbc8403 100644
 --- a/src/main/queue/generation-queue.ts
 +++ b/src/main/queue/generation-queue.ts
 @@ -11,6 +11,7 @@ import type {
@@ -4824,10 +4901,18 @@ index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..4a33cb396e5680217ff065ecc0acf148
      }))
      try {
        for (const item of entries) this.items.set(item.id, item)
-@@ -161,25 +193,93 @@ export class GenerationQueue extends EventEmitter {
+@@ -161,25 +193,101 @@ export class GenerationQueue extends EventEmitter {
      else if (detached) this.emitChanged()
    }
  
++  /** [custom] 뽑는 중인 항목에 알려 둘 것을 붙인다 (결과 파일에 같이 적힌다) */
++  setWarning(id: string, warning: string): void {
++    const item = this.items.get(id)
++    if (!item) return
++    item.warning = warning
++    this.emitChanged()
++  }
++
 +  /**
 +   * [custom] 그 씬을 지금 뽑는 중이면 'generating', 기다리는 항목만 있으면 'pending', 없으면 null.
 +   * parallel: 동시 생성(계정 2개 이상) 중인지 — 기다리는 항목을 다른 계정이 먼저 뽑을 수 있다.
@@ -4922,7 +5007,7 @@ index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..4a33cb396e5680217ff065ecc0acf148
          next.state = 'generating'
          const controller = new AbortController()
          this.controllers.set(next.id, controller)
-@@ -220,6 +320,110 @@ export class GenerationQueue extends EventEmitter {
+@@ -220,6 +328,110 @@ export class GenerationQueue extends EventEmitter {
      } finally {
        this.running = false
        this.emitChanged()
@@ -5033,7 +5118,7 @@ index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..4a33cb396e5680217ff065ecc0acf148
      }
    }
  
-@@ -228,11 +432,15 @@ export class GenerationQueue extends EventEmitter {
+@@ -228,11 +440,15 @@ export class GenerationQueue extends EventEmitter {
     * 재시도 대기 중엔 retrying 플래그로 UI에 알린다 (state는 'generating' 유지).
     * 같은 controller를 재시도 내내 공유하므로 대기 중 취소도 정상 반영된다.
     */
@@ -5051,7 +5136,7 @@ index 73b903dbbf31ad3875454bb56ef8eb5dc47201f3..4a33cb396e5680217ff065ecc0acf148
        } catch (e) {
          if (signal.aborted || isAbortError(e)) throw e
          if (attempt >= MAX_RETRIES || !isRetryableError(e)) throw e
-@@ -258,6 +466,16 @@ export class GenerationQueue extends EventEmitter {
+@@ -258,6 +474,16 @@ export class GenerationQueue extends EventEmitter {
      return undefined
    }
  
@@ -5148,11 +5233,11 @@ index 4fc844cd20ffe349d381fd5697d66e899c8bb9de..a6efdaa8fbb2e4a85eccc12dbe8584e5
    model: string,
    ids?: number[]
 diff --git a/src/main/scenes/import-formats.ts b/src/main/scenes/import-formats.ts
-index 685712934883de4fc80ec31f65be1587d4b8be3e..c749ceb9d4ffb807c5b17f0b68dc01c930babc46 100644
+index 685712934883de4fc80ec31f65be1587d4b8be3e..dc40851ab7615bf8099649590cad106084340658 100644
 --- a/src/main/scenes/import-formats.ts
 +++ b/src/main/scenes/import-formats.ts
-@@ -1,10 +1,26 @@
-+import type { SceneImg2Img } from '../../shared/types'
+@@ -1,10 +1,28 @@
++import type { SceneCharacter, SceneImg2Img } from '../../shared/types'
 +
  /** 씬 JSON 가져오기로 들어오는 씬 1개 (없는 필드는 저장할 때 기본값) */
  export interface ImportedScene {
@@ -5176,10 +5261,12 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..c749ceb9d4ffb807c5b17f0b68dc01c9
 +  references?: boolean
 +  /** [custom] 씬별 i2i — 객체면 그 그림을 원본으로 i2i, null이면 끄고 t2i로 (칸이 없으면 그대로) */
 +  img2img?: SceneImg2Img | null
++  /** [custom] 씬별 캐릭터 프롬프트 — 배열이면 그 인물들([]면 끄기), null이면 끄기 (칸이 없으면 그대로) */
++  characters?: SceneCharacter[]
  }
  
  type Obj = Record<string, unknown>
-@@ -14,6 +30,33 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
+@@ -14,6 +32,70 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
  const num = (v: unknown): number | undefined =>
    typeof v === 'number' && Number.isFinite(v) ? v : undefined
  
@@ -5189,7 +5276,8 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..c749ceb9d4ffb807c5b17f0b68dc01c9
 +/**
 + * [custom] 씬 JSON의 `img2img` 칸 — `{ source, strength, noise }`. source는 그림 경로나 씬 번호(숫자도 됨).
 + * null·false = 끄기. 칸이 없거나 source가 비었으면 undefined (그대로 둔다).
-+ * strength 0.01~0.99 (기본 0.5), noise 0~0.99 (기본 0) — 소수 둘째 자리까지.
++ * strength 0.01~0.99 (기본 0.5, 마스크가 있으면 1까지), noise 0~0.99 (기본 0) — 소수 둘째 자리까지.
++ * mask = 인페인트 마스크 그림 경로 (흰색 = 다시 그릴 곳).
 + */
 +export function parseImg2Img(v: unknown): SceneImg2Img | null | undefined {
 +  if (v === null || v === false) return null
@@ -5200,20 +5288,56 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..c749ceb9d4ffb807c5b17f0b68dc01c9
 +  const round = (n: number): number => Math.round(n * 100) / 100
 +  const strength = num(v.strength)
 +  const noise = num(v.noise)
++  const mask = str(v.mask)?.normalize('NFC').trim()
++  const top = mask ? 1 : 0.99
 +  return {
 +    source,
 +    strength:
 +      strength === undefined
 +        ? I2I_DEFAULT_STRENGTH
-+        : Math.min(0.99, Math.max(0.01, round(strength))),
-+    noise: noise === undefined ? I2I_DEFAULT_NOISE : Math.min(0.99, Math.max(0, round(noise)))
++        : Math.min(top, Math.max(0.01, round(strength))),
++    noise: noise === undefined ? I2I_DEFAULT_NOISE : Math.min(0.99, Math.max(0, round(noise))),
++    ...(mask ? { mask } : {})
 +  }
++}
++
++/** NAI 캐릭터 프롬프트 한도 */
++export const SCENE_CHARACTERS_MAX = 6
++const position = (n: number): number => Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000
++
++/**
++ * [custom] 씬 JSON의 `characters` 칸 — `[{ prompt, negativePrompt?, x?, y? }]` 최대 6명.
++ * null·[] = 끄기([]). 칸이 없으면 undefined (그대로). prompt가 빈 인물은 뺀다.
++ * x·y는 0~1(왼쪽 위가 0, 소수 셋째 자리까지). 둘 중 하나라도 없으면 위치 없음.
++ */
++export function parseCharacters(v: unknown): SceneCharacter[] | undefined {
++  if (v === null) return []
++  if (!Array.isArray(v)) return undefined
++  return v
++    .filter(isObj)
++    .map((c) => {
++      const prompt = str(c.prompt)?.trim() ?? ''
++      const x = num(c.x)
++      const y = num(c.y)
++      return {
++        prompt,
++        negativePrompt: str(c.negativePrompt)?.trim() ?? '',
++        ...(x !== undefined && y !== undefined
++          ? {
++              x: position(x),
++              y: position(y)
++            }
++          : {})
++      }
++    })
++    .filter((c) => c.prompt)
++    .slice(0, SCENE_CHARACTERS_MAX)
 +}
 +
  /**
   * 씬 JSON을 해석한다 — NAIS2 `importPreset`이 받던 형식을 모두 받는다.
   * - NAIS3/NAIS2 내보내기: `{ scenes: [{ name, prompt | scenePrompt, ... }] }`
-@@ -43,10 +86,16 @@ export function parseSceneImport(raw: string): ImportedScene[] | null {
+@@ -43,10 +125,19 @@ export function parseSceneImport(raw: string): ImportedScene[] | null {
    if (Array.isArray(data.scenes)) {
      return data.scenes.filter(isObj).map((s) => ({
        name: str(s.name),
@@ -5228,12 +5352,15 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..c749ceb9d4ffb807c5b17f0b68dc01c9
 +      ...(typeof s.transparent === 'boolean' ? { transparent: s.transparent } : {}), // [custom]
 +      ...(typeof s.autoNegative === 'boolean' ? { autoNegative: s.autoNegative } : {}), // [custom]
 +      ...(typeof s.references === 'boolean' ? { references: s.references } : {}), // [custom]
-+      ...(parseImg2Img(s.img2img) !== undefined ? { img2img: parseImg2Img(s.img2img) } : {}) // [custom]
++      ...(parseImg2Img(s.img2img) !== undefined ? { img2img: parseImg2Img(s.img2img) } : {}), // [custom]
++      ...(parseCharacters(s.characters) !== undefined
++        ? { characters: parseCharacters(s.characters) }
++        : {}) // [custom]
      }))
    }
  
 diff --git a/src/main/scenes/repo.ts b/src/main/scenes/repo.ts
-index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b1703271b9ec 100644
+index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..8e02668d4a9cb7659e6d6b3d8be47b820a321850 100644
 --- a/src/main/scenes/repo.ts
 +++ b/src/main/scenes/repo.ts
 @@ -1,3 +1,5 @@
@@ -5242,15 +5369,16 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
  import { BrowserWindow } from 'electron'
  import { showOpenDialog, showSaveDialog } from '../dialogs'
  import { readFileSync, unlinkSync, writeFileSync } from 'fs'
-@@ -10,6 +12,7 @@ import type {
+@@ -10,6 +12,8 @@ import type {
    QueueItem,
    Scene,
    SceneImage,
++  SceneCharacter,
 +  SceneImg2Img,
    ScenePreset,
    SceneReservation
  } from '../../shared/types'
-@@ -17,7 +20,7 @@ import { getDb } from '../db'
+@@ -17,7 +21,7 @@ import { getDb } from '../db'
  import { dropMemoryImage, isMemoryPath, libraryRoot, storedThumbnailUrl } from '../images/storage'
  import { t } from '../i18n'
  import { sceneEvents } from './events'
@@ -5259,7 +5387,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
  
  interface Row {
    id: number
-@@ -29,6 +32,11 @@ interface Row {
+@@ -29,6 +33,12 @@ interface Row {
    height: number
    reserve_count: number
    reserve_json?: string | null
@@ -5268,10 +5396,11 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +  transparent?: number | null
 +  refs_off?: number | null
 +  i2i?: string | null
++  chars?: string | null
  }
  
  /** 출연별 예약 내역 파싱 (키 '' = 사이드바) */
-@@ -84,10 +92,282 @@ function toScene(
+@@ -84,10 +94,335 @@ function toScene(
      thumbnailUrl: storedThumbnailUrl('image', r.thumb_id, r.thumb_created_at, r.thumb_size),
      thumbnailPath: r.thumb_path ?? '',
      imageCount: r.image_count,
@@ -5281,7 +5410,8 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +    ...(r.memo ? { memo: r.memo } : {}), // [custom] 씬 메모
 +    ...(r.transparent ? { transparent: true } : {}), // [custom] 씬별 투명 배경
 +    ...(r.refs_off ? { referencesOff: true } : {}), // [custom] 씬별 레퍼런스 끄기
-+    ...(r.i2i ? { img2img: JSON.parse(r.i2i) as SceneImg2Img } : {}) // [custom] 씬별 i2i
++    ...(r.i2i ? { img2img: i2iOf(JSON.parse(r.i2i)) } : {}), // [custom] 씬별 i2i
++    ...(r.chars ? { characters: JSON.parse(r.chars) as SceneCharacter[] } : {}) // [custom] 씬별 인물
    }
  }
  
@@ -5319,9 +5449,18 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +         scene_id INTEGER PRIMARY KEY,
 +         source TEXT NOT NULL,
 +         strength REAL NOT NULL,
-+         noise REAL NOT NULL
++         noise REAL NOT NULL,
++         mask TEXT
 +       )`
 +    )
++    // 씬별 캐릭터 프롬프트 — 줄이 있으면 그 씬은 이 인물들로 보낸다 (JSON 배열)
++    db.exec(
++      'CREATE TABLE IF NOT EXISTS custom_scene_chars (scene_id INTEGER PRIMARY KEY, chars TEXT NOT NULL)'
++    )
++    // 인페인트 마스크 칸이 없던 때 만든 표에 더한다
++    const i2iCols = db.prepare('PRAGMA table_info(custom_scene_i2i)').all() as { name: string }[]
++    if (!i2iCols.some((c) => c.name === 'mask'))
++      db.exec('ALTER TABLE custom_scene_i2i ADD COLUMN mask TEXT')
 +    // 기준 칸이 없던 때 만든 표에 더한다
 +    const cols = db.prepare('PRAGMA table_info(custom_scene_marks)').all() as { name: string }[]
 +    for (const col of ['base_prompt', 'base_negative'])
@@ -5428,16 +5567,57 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +
 +/** [custom] 씬별 i2i 설정을 JSON 한 칸으로 읽는 SQL */
 +function i2iSql(table: string): string {
-+  return `(SELECT json_object('source', source, 'strength', strength, 'noise', noise)
++  return `(SELECT json_object('source', source, 'strength', strength, 'noise', noise, 'mask', mask)
 +           FROM custom_scene_i2i WHERE scene_id = ${table}.id)`
++}
++
++/** [custom] 씬별 캐릭터 프롬프트를 JSON 한 칸으로 읽는 SQL */
++function charsSql(table: string): string {
++  return `(SELECT chars FROM custom_scene_chars WHERE scene_id = ${table}.id)`
++}
++
++/** [custom] DB에서 읽은 i2i 묶음 — 마스크가 없으면 칸을 뺀다 */
++function i2iOf(raw: {
++  source: string
++  strength: number
++  noise: number
++  mask?: string | null
++}): SceneImg2Img {
++  return {
++    source: raw.source,
++    strength: raw.strength,
++    noise: raw.noise,
++    ...(raw.mask ? { mask: raw.mask } : {})
++  }
 +}
 +
 +/** [custom] 씬별 i2i 설정 (없으면 null) */
 +export function getSceneImg2Img(id: number): SceneImg2Img | null {
 +  const r = marksDb()
-+    .prepare('SELECT source, strength, noise FROM custom_scene_i2i WHERE scene_id = ?')
-+    .get(id) as SceneImg2Img | undefined
-+  return r ? { source: r.source, strength: r.strength, noise: r.noise } : null
++    .prepare('SELECT source, strength, noise, mask FROM custom_scene_i2i WHERE scene_id = ?')
++    .get(id) as { source: string; strength: number; noise: number; mask: string | null } | undefined
++  return r ? i2iOf(r) : null
++}
++
++/** [custom] 씬별 캐릭터 프롬프트 (없으면 빈 배열) */
++export function getSceneCharacters(id: number): SceneCharacter[] {
++  const r = marksDb().prepare('SELECT chars FROM custom_scene_chars WHERE scene_id = ?').get(id) as
++    { chars: string } | undefined
++  return r ? (JSON.parse(r.chars) as SceneCharacter[]) : []
++}
++
++/** [custom] 씬별 캐릭터 프롬프트 넣기([]면 끄기). 값이 실제로 바뀌었으면 true */
++export function setSceneCharacters(id: number, chars: SceneCharacter[]): boolean {
++  const db = marksDb()
++  const next = JSON.stringify(chars)
++  if (JSON.stringify(getSceneCharacters(id)) === next) return false
++  if (chars.length === 0) db.prepare('DELETE FROM custom_scene_chars WHERE scene_id = ?').run(id)
++  else
++    db.prepare(
++      `INSERT INTO custom_scene_chars (scene_id, chars) VALUES (?, ?)
++       ON CONFLICT(scene_id) DO UPDATE SET chars = excluded.chars`
++    ).run(id, next)
++  return true
 +}
 +
 +/** [custom] 씬별 i2i 켜기(설정)·끄기(null). 값이 실제로 바뀌었으면 true */
@@ -5450,16 +5630,17 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +      value &&
 +      before.source === value.source &&
 +      before.strength === value.strength &&
-+      before.noise === value.noise)
++      before.noise === value.noise &&
++      (before.mask ?? null) === (value.mask ?? null))
 +  )
 +    return false
 +  if (value === null) db.prepare('DELETE FROM custom_scene_i2i WHERE scene_id = ?').run(id)
 +  else
 +    db.prepare(
-+      `INSERT INTO custom_scene_i2i (scene_id, source, strength, noise) VALUES (?, ?, ?, ?)
++      `INSERT INTO custom_scene_i2i (scene_id, source, strength, noise, mask) VALUES (?, ?, ?, ?, ?)
 +       ON CONFLICT(scene_id) DO UPDATE SET source = excluded.source,
-+         strength = excluded.strength, noise = excluded.noise`
-+    ).run(id, value.source, value.strength, value.noise)
++         strength = excluded.strength, noise = excluded.noise, mask = excluded.mask`
++    ).run(id, value.source, value.strength, value.noise, value.mask ?? null)
 +  return true
 +}
 +
@@ -5532,6 +5713,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +  db.prepare(`DELETE FROM custom_scene_transparent WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_refs_off WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_i2i WHERE scene_id IN (${list})`).run(...ids)
++  db.prepare(`DELETE FROM custom_scene_chars WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_marks WHERE scene_id IN (${list})`).run(...ids)
 +})
 +
@@ -5555,7 +5737,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
  // ── 프리셋 ──────────────────────────────────────────────
  export function listPresets(): ScenePreset[] {
    const rows = getDb()
-@@ -159,10 +439,15 @@ export function listScenes(presetId: number): Scene[] {
+@@ -159,10 +494,16 @@ export function listScenes(presetId: number): Scene[] {
    // 카드 썸네일: 즐겨찾기가 있으면 최상단(최신) 즐겨찾기, 없으면 최신 이미지 (NAIS2 방식)
    // The cover row is looked up once and joined. Because favorites sort first, the cover
    // is a favorite exactly when the scene has one, so it also answers has_favorite.
@@ -5569,10 +5751,11 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +              (SELECT 1 FROM custom_scene_transparent WHERE scene_id = s.id) AS transparent,
 +              (SELECT 1 FROM custom_scene_refs_off WHERE scene_id = s.id) AS refs_off,
 +              ${i2iSql('s')} AS i2i,
++              ${charsSql('s')} AS chars,
                cover.id AS thumb_id,
                cover.created_at AS thumb_created_at,
                length(cover.thumbnail) AS thumb_size,
-@@ -202,10 +487,15 @@ export function getPresetName(id: number): string | null {
+@@ -202,10 +543,16 @@ export function getPresetName(id: number): string | null {
  }
  
  export function getScene(id: number): Scene | null {
@@ -5586,11 +5769,12 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +              (SELECT memo FROM custom_scene_memos WHERE scene_id = gen_scenes.id) AS memo,
 +              (SELECT 1 FROM custom_scene_transparent WHERE scene_id = gen_scenes.id) AS transparent,
 +              (SELECT 1 FROM custom_scene_refs_off WHERE scene_id = gen_scenes.id) AS refs_off,
-+              ${i2iSql('gen_scenes')} AS i2i
++              ${i2iSql('gen_scenes')} AS i2i,
++              ${charsSql('gen_scenes')} AS chars
         FROM gen_scenes WHERE id = ?`
      )
      .get(id, id) as (Row & { image_count: number }) | undefined
-@@ -273,6 +563,22 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
+@@ -273,6 +620,22 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
      values.push(patch[key])
    }
    if (sets.length === 0) return
@@ -5613,7 +5797,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
    sets.push(`updated_at = datetime('now')`)
    getDb()
      .prepare(`UPDATE gen_scenes SET ${sets.join(', ')} WHERE id = ?`)
-@@ -281,6 +587,7 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
+@@ -281,6 +644,7 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
  
  export function deleteScene(id: number): void {
    getDb().prepare('DELETE FROM gen_scenes WHERE id = ?').run(id)
@@ -5621,7 +5805,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
    sceneEvents.emit('deleted', [id])
  }
  
-@@ -585,9 +892,14 @@ export function deleteImage(id: number, deleteFile: boolean): void {
+@@ -585,9 +949,15 @@ export function deleteImage(id: number, deleteFile: boolean): void {
  
  // ── JSON / ZIP ──────────────────────────────────────────
  export async function exportScenesJson(presetId: number): Promise<boolean> {
@@ -5633,12 +5817,13 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +              (SELECT memo FROM custom_scene_memos WHERE scene_id = gen_scenes.id) AS memo,
 +              (SELECT 1 FROM custom_scene_transparent WHERE scene_id = gen_scenes.id) AS transparent,
 +              (SELECT 1 FROM custom_scene_refs_off WHERE scene_id = gen_scenes.id) AS refs_off,
-+              ${i2iSql('gen_scenes')} AS i2i
++              ${i2iSql('gen_scenes')} AS i2i,
++              ${charsSql('gen_scenes')} AS chars
 +       FROM gen_scenes WHERE preset_id = ? ORDER BY sort_order, id`
      )
      .all(presetId) as Row[]
    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-@@ -602,9 +914,19 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
+@@ -602,9 +972,20 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
      prompt: s.prompt,
      negativePrompt: s.negative_prompt,
      width: s.width,
@@ -5647,7 +5832,8 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +    ...(s.memo ? { memo: s.memo } : {}), // [custom] 씬 메모
 +    ...(s.transparent ? { transparent: true } : {}), // [custom] 씬별 투명 배경
 +    ...(s.refs_off ? { references: false } : {}), // [custom] 씬별 레퍼런스 끄기
-+    ...(s.i2i ? { img2img: JSON.parse(s.i2i) as SceneImg2Img } : {}) // [custom] 씬별 i2i
++    ...(s.i2i ? { img2img: i2iOf(JSON.parse(s.i2i)) } : {}), // [custom] 씬별 i2i
++    ...(s.chars ? { characters: JSON.parse(s.chars) as SceneCharacter[] } : {}) // [custom] 씬별 인물
    }))
 -  writeFileSync(result.filePath, JSON.stringify({ version: 1, scenes: data }, null, 2), 'utf-8')
 +  // [custom] 프리셋 이름을 같이 적는다 — 감시 폴더가 이 이름으로 넣을 프리셋을 정한다
@@ -5660,7 +5846,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
    return true
  }
  
-@@ -620,6 +942,68 @@ export async function importScenesJson(
+@@ -620,6 +1001,73 @@ export async function importScenesJson(
    if (result.canceled || result.filePaths.length === 0) return { count: 0, canceled: true }
    const scenes = parseSceneImport(readFileSync(result.filePaths[0], 'utf-8'))
    if (!scenes) return { count: 0, unrecognized: true }
@@ -5721,6 +5907,11 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +    if (value === undefined || !setSceneImg2Img(sceneId, value)) return
 +    if (!outcome.sceneIds.includes(sceneId)) outcome.sceneIds.push(sceneId)
 +  }
++  // [custom] 씬별 캐릭터 프롬프트 — 칸이 있을 때만 맞춘다. 바뀌면 다시 뽑을 씬으로 친다
++  const applyCharacters = (sceneId: number, value: SceneCharacter[] | undefined): void => {
++    if (value === undefined || !setSceneCharacters(sceneId, value)) return
++    if (!outcome.sceneIds.includes(sceneId)) outcome.sceneIds.push(sceneId)
++  }
 +  // [custom] 네거 짝 자동 붙이기 — 칸이 있을 때만 맞춘다. 바뀌면 다시 뽑을 씬으로 친다
 +  const applyAutoNegative = (sceneId: number, value: boolean | undefined): void => {
 +    if (value === undefined || !setSceneNegativeOff(sceneId, !value)) return
@@ -5729,7 +5920,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
    const db = getDb()
    const max = db
      .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM gen_scenes WHERE preset_id = ?')
-@@ -628,20 +1012,93 @@ export async function importScenesJson(
+@@ -628,20 +1076,96 @@ export async function importScenesJson(
    const stmt = db.prepare(
      'INSERT INTO gen_scenes (preset_id, name, prompt, negative_prompt, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)'
    )
@@ -5760,6 +5951,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +        applyAutoNegative(target.id, s.autoNegative)
 +        applyReferences(target.id, s.references)
 +        applyImg2Img(target.id, s.img2img)
++        applyCharacters(target.id, s.characters)
 +        continue
 +      }
 +      const name = s.name ?? t('ui.scene')
@@ -5796,6 +5988,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +        applyAutoNegative(existing.id, s.autoNegative)
 +        applyReferences(existing.id, s.references)
 +        applyImg2Img(existing.id, s.img2img)
++        applyCharacters(existing.id, s.characters)
 +        continue
 +      }
 +      outcome.added++
@@ -5816,6 +6009,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..bd213adb1308bdbc65b7f5ec37d1b170
 +      if (s.autoNegative === false) setSceneNegativeOff(Number(inserted.lastInsertRowid), true) // [custom]
 +      if (s.references === false) setSceneReferencesOff(Number(inserted.lastInsertRowid), true) // [custom]
 +      if (s.img2img) setSceneImg2Img(Number(inserted.lastInsertRowid), s.img2img) // [custom]
++      if (s.characters?.length) setSceneCharacters(Number(inserted.lastInsertRowid), s.characters) // [custom]
      }
    })()
 -  return { count: scenes.length }
@@ -8334,6 +8528,205 @@ index 0000000000000000000000000000000000000000..cc4b24599c93c7d4474326da1fb69963
 +    </Popover>
 +  )
 +}
+diff --git a/src/renderer/src/components/custom-scene-characters.tsx b/src/renderer/src/components/custom-scene-characters.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..5642ceb50e8d8dc6e5c77a46047d2855d619482c
+--- /dev/null
++++ b/src/renderer/src/components/custom-scene-characters.tsx
+@@ -0,0 +1,193 @@
++import { Move, Plus, UsersRound, X } from 'lucide-react'
++import { useEffect, useRef, useState } from 'react'
++import type { CharacterCard, Scene, SceneCharacter } from '@shared/types'
++import { DEFAULT_POSITION_GUIDES } from '../lib/character-position'
++import { useT } from '../lib/i18n'
++import { cn } from '../lib/utils'
++import { useScenesStore } from '../stores/scenes-store'
++import { CharacterPositionCanvas } from './character-position-editor'
++import { PromptEditor } from './prompt-editor'
++
++/** NAI 캐릭터 프롬프트 한도 */
++const MAX = 6
++/** 글자를 칠 때마다 저장하지 않고 잠깐 멈추면 저장한다 */
++const SAVE_MS = 400
++
++const hasPosition = (c: SceneCharacter): boolean => c.x !== undefined && c.y !== undefined
++
++/** 위치를 켤 때 위치가 없는 인물을 가로로 고르게 놓는다 */
++function spread(chars: SceneCharacter[]): SceneCharacter[] {
++  return chars.map((c, i) =>
++    hasPosition(c)
++      ? c
++      : { ...c, x: Math.round(((i + 1) / (chars.length + 1)) * 1000) / 1000, y: 0.5 }
++  )
++}
++
++const withoutPosition = (c: SceneCharacter): SceneCharacter => ({
++  prompt: c.prompt,
++  negativePrompt: c.negativePrompt
++})
++
++/**
++ * [custom] 씬별 인물 — 씬마다 캐릭터 프롬프트를 넣고 위치를 잡는다.
++ * 넣어 둔 씬은 사이드바 캐릭터 대신 이 인물들로 뽑는다 (씬 JSON의 `characters` 칸과 같은 값).
++ */
++export function SceneCharacters({ scene }: { scene: Scene }): React.JSX.Element {
++  const t = useT()
++  const setCharacters = useScenesStore((s) => s.setCharacters)
++  const [chars, setChars] = useState<SceneCharacter[]>(scene.characters ?? [])
++  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
++  const pending = useRef<SceneCharacter[] | null>(null)
++  // 마지막으로 저장한 값 — 저장이 돌아와 다시 읽힐 때 아직 비어 있는 새 인물 칸이 사라지지 않게
++  const lastSaved = useRef<string | null>(null)
++
++  // 다른 씬으로 바꾸거나 감시 폴더가 바꾸면 다시 읽는다 (치는 중인 글은 저장한 뒤에)
++  const sceneKey = `${scene.id}:${JSON.stringify(scene.characters ?? [])}`
++  useEffect(() => {
++    if (pending.current) return
++    if (lastSaved.current === JSON.stringify(scene.characters ?? [])) return
++    lastSaved.current = null
++    setChars(scene.characters ?? [])
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [sceneKey])
++
++  // 씬을 떠날 때 못 한 저장을 마친다
++  useEffect(() => {
++    const id = scene.id
++    return () => {
++      clearTimeout(timer.current)
++      if (pending.current)
++        void setCharacters(
++          id,
++          pending.current.filter((c) => c.prompt.trim())
++        )
++      pending.current = null
++      lastSaved.current = null
++    }
++  }, [scene.id, setCharacters])
++
++  const save = (next: SceneCharacter[], now = false): void => {
++    setChars(next)
++    pending.current = next
++    clearTimeout(timer.current)
++    const run = (): void => {
++      pending.current = null
++      // 빈 인물은 저장하지 않는다 (보낼 수 없다)
++      const kept = next.filter((c) => c.prompt.trim())
++      lastSaved.current = JSON.stringify(kept)
++      void setCharacters(scene.id, kept)
++    }
++    if (now) run()
++    else timer.current = setTimeout(run, SAVE_MS)
++  }
++
++  const positions = chars.length > 0 && chars.some(hasPosition)
++  const patch = (index: number, change: Partial<SceneCharacter>, now = false): void =>
++    save(
++      chars.map((c, i) => (i === index ? { ...c, ...change } : c)),
++      now
++    )
++
++  const cards: CharacterCard[] = chars.map((c, i) => ({
++    id: i,
++    name: t('ui.customSceneCharacterNameValue', i + 1),
++    prompt: c.prompt,
++    negativePrompt: c.negativePrompt,
++    thumbnail: '',
++    enabled: true,
++    center: { x: c.x ?? 0.5, y: c.y ?? 0.5 },
++    folderId: null
++  }))
++
++  return (
++    <section className="mt-2 grid gap-2 rounded-lg border border-line p-2">
++      <div className="flex items-center gap-2 text-[12px]">
++        <UsersRound size={13} className="text-muted" />
++        <span className="font-medium text-ink">{t('ui.customSceneCharacters')}</span>
++        {chars.length > 0 && <span className="text-muted">{chars.length}</span>}
++        <div className="flex-1" />
++        {chars.length > 0 && (
++          <button
++            type="button"
++            aria-pressed={positions}
++            title={t('ui.customSceneCharactersPositionsHint')}
++            className={cn(
++              'flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors',
++              positions ? 'bg-accent text-on-accent' : 'bg-surface-2 text-muted hover:text-ink'
++            )}
++            onClick={() => save(positions ? chars.map(withoutPosition) : spread(chars), true)}
++          >
++            <Move size={12} /> {t('ui.customSceneCharactersPositions')}
++          </button>
++        )}
++        <button
++          type="button"
++          disabled={chars.length >= MAX}
++          className="flex h-6 items-center gap-1 rounded-md bg-surface-2 px-2 text-[11.5px] font-medium text-muted transition-colors hover:text-ink disabled:opacity-40"
++          onClick={() => {
++            const added: SceneCharacter = { prompt: '', negativePrompt: '' }
++            const next = [...chars, added]
++            // 위치를 쓰는 중이면 새 인물도 위치를 준다
++            setChars(positions ? spread(next) : next)
++          }}
++        >
++          <Plus size={12} /> {t('ui.customSceneCharacterAdd')}
++        </button>
++      </div>
++      {chars.length > 0 && (
++        <p className="text-[11px] leading-snug text-faint">{t('ui.customSceneCharactersHint')}</p>
++      )}
++      {chars.map((c, i) => (
++        <div key={i} className="grid gap-1">
++          <div className="flex items-center gap-1.5 text-[11.5px] text-muted">
++            <span className="grid size-5 place-items-center rounded-full bg-surface-2 text-[10.5px] font-semibold text-ink">
++              {i + 1}
++            </span>
++            <span>{t('ui.customSceneCharacterNameValue', i + 1)}</span>
++            <div className="flex-1" />
++            <button
++              type="button"
++              className="grid size-6 place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-danger-ink"
++              title={t('ui.customSceneCharacterRemoveValue', i + 1)}
++              aria-label={t('ui.customSceneCharacterRemoveValue', i + 1)}
++              onClick={() =>
++                save(
++                  chars.filter((_, j) => j !== i),
++                  true
++                )
++              }
++            >
++              <X size={13} />
++            </button>
++          </div>
++          <PromptEditor
++            value={c.prompt}
++            onValueChange={(v) => patch(i, { prompt: v })}
++            placeholder={t('ui.customSceneCharacterNameValue', i + 1)}
++            className="h-20 max-h-96 min-h-14 resize-y"
++          />
++          <PromptEditor
++            value={c.negativePrompt}
++            onValueChange={(v) => patch(i, { negativePrompt: v })}
++            placeholder={t('ui.customSceneCharacterNegativeValue', i + 1)}
++            negative
++            className="h-12 max-h-64 min-h-10 resize-y"
++          />
++        </div>
++      ))}
++      {positions && (
++        <div className="flex justify-center rounded-lg bg-surface-2 p-1.5">
++          <CharacterPositionCanvas
++            characters={cards}
++            width={scene.width}
++            height={scene.height}
++            guides={DEFAULT_POSITION_GUIDES}
++            maxHeight="260px"
++            onPosition={(index, center) => patch(index, { x: center.x, y: center.y })}
++          />
++        </div>
++      )}
++    </section>
++  )
++}
 diff --git a/src/renderer/src/components/custom-scene-review.tsx b/src/renderer/src/components/custom-scene-review.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..a00467b9e4b6dc155d84d3428fbabbf3259554b5
@@ -10019,7 +10412,7 @@ index a2795f245fcbff0b2990c56b5922aa586a786c6f..6edbccda67a7fa14d82c57cc03e0b418
  
        <ParamsDialog open={paramsOpen} onOpenChange={setParamsOpen} />
 diff --git a/src/renderer/src/components/scene-detail.tsx b/src/renderer/src/components/scene-detail.tsx
-index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4bc51ded92 100644
+index 9e4a7b860143a12c04a08d50d7fee20c25addfce..3833b2815e8c472fb3f44d69a84609511f9f0c9c 100644
 --- a/src/renderer/src/components/scene-detail.tsx
 +++ b/src/renderer/src/components/scene-detail.tsx
 @@ -1,5 +1,5 @@
@@ -10030,7 +10423,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
  import type { Scene } from '@shared/types'
  import { isMediumEffortModel, promptTokenLimit } from '@shared/nai-models'
  import { imageUrl } from '../lib/constants'
-@@ -16,6 +16,15 @@ import { PromptEditor } from './prompt-editor'
+@@ -16,6 +16,16 @@ import { PromptEditor } from './prompt-editor'
  import { ReserveCount } from './reserve-count'
  import { Button } from './ui/button'
  import { useT } from '../lib/i18n'
@@ -10043,10 +10436,11 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
 +import { useSceneBase } from '../lib/custom-scene-base'
 +import { ChangedTagsNote } from './custom-changed-tags'
 +import { SceneNegativePairs } from './custom-fragment-negative'
++import { SceneCharacters } from './custom-scene-characters'
  
  export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
    const t = useT()
-@@ -36,6 +45,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -36,6 +46,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
    const favoritesOnly = useScenesStore((s) => s.favoritesOnly)
    const setFavoritesOnly = useScenesStore((s) => s.setFavoritesOnly)
    const deleteNonFavorites = useScenesStore((s) => s.deleteNonFavorites)
@@ -10054,7 +10448,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
  
    const source = useGenerationStore((s) => s.source)
    const basePrompt = useGenerationStore((s) => s.request.prompt)
-@@ -43,13 +53,28 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -43,13 +54,28 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
    const model = useGenerationStore((s) => s.request.model)
    const tokenLimit = promptTokenLimit(model)
    const charItems = useCharactersStore((s) => s.items)
@@ -10087,7 +10481,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
    const sentinelRef = useRef<HTMLDivElement>(null)
    const [cols, setCols] = useState(3)
    const [lightboxIdx, setLightboxIdx] = useState(-1)
-@@ -145,7 +170,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -145,7 +171,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
    }, [scene.id, images.length, imagesTotal, imagesLoading, loadImages])
  
    return (
@@ -10096,7 +10490,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
        {/* 헤더 */}
        <div className="flex items-center gap-2 border-b border-line px-3 py-2">
          <Button size="sm" variant="ghost" className="gap-1" onClick={() => select(null)}>
-@@ -208,6 +233,18 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -208,6 +234,18 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
            </button>
          </div>
        </div>
@@ -10115,7 +10509,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
  
        {source && (
          <p className="border-b border-line bg-surface-2 px-3 py-1 text-[11px] text-muted">
-@@ -230,7 +267,9 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -230,7 +268,9 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
              tokensOverride={sceneTokens.pos}
              tokenLimit={tokenLimit}
              className="h-32 max-h-[520px] min-h-24 resize-y"
@@ -10125,7 +10519,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
            {isMediumEffortModel(model) && (
              // Medium effort는 씬 네거티브도 보내지 않는다
              <p className="text-[11.5px] leading-snug text-faint">
-@@ -245,7 +284,13 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -245,7 +285,15 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
              tokensOverride={isMediumEffortModel(model) ? null : sceneTokens.neg}
              tokenLimit={tokenLimit}
              className="h-20 max-h-96 min-h-16 resize-y"
@@ -10136,10 +10530,12 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
 +          )}
 +          {/* [custom] 뽑을 때 자동으로 붙는 네거 짝 + 이 씬에는 안 넣기 */}
 +          <SceneNegativePairs scene={scene} prompts={pairPrompts} negative={pairNegative} />
++          {/* [custom] 씬별 인물 — 캐릭터 프롬프트와 위치 */}
++          <SceneCharacters scene={scene} />
          </div>
  
          <div className="mt-4 mb-2 flex items-center gap-2 text-[12px] text-muted">
-@@ -318,7 +363,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -318,7 +366,7 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
                  className="relative overflow-hidden rounded-md bg-surface-2 ring-2 ring-accent/50"
                  style={{ aspectRatio: `${scene.width} / ${scene.height}` }}
                >
@@ -10148,7 +10544,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
                  {streaming && (
                    <span className="absolute bottom-1 left-1 rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-medium text-white">
                      {t('ui.generating')}
-@@ -405,8 +450,14 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
+@@ -405,8 +453,14 @@ export function SceneDetail({ scene }: { scene: Scene }): React.JSX.Element {
   * Streaming tile image. Subscribes to the preview frame on its own so each step re-renders
   * only this tile, and keeps the last frame after streaming ends until the parent releases it.
   */
@@ -10166,7 +10562,7 @@ index 9e4a7b860143a12c04a08d50d7fee20c25addfce..b207cc7f46305d0c208698c5ac39ab4b
    // Remember the latest frame during render (no extra effect pass per step)
    if (streaming && previewPng && previewPng !== heldFrame) setHeldFrame(previewPng)
 diff --git a/src/renderer/src/components/scene-mode.tsx b/src/renderer/src/components/scene-mode.tsx
-index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b03cce22f4 100644
+index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..6a1dc0ec630debb335673365984e3746def6408d 100644
 --- a/src/renderer/src/components/scene-mode.tsx
 +++ b/src/renderer/src/components/scene-mode.tsx
 @@ -1,13 +1,23 @@
@@ -10332,17 +10728,6 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b0
 -                      'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',
 -                      p.id === activePresetId && 'font-semibold text-accent-ink'
 -                    )}
--                  >
--                    <span className="truncate">{p.name}</span>
--                  </div>
--                  <button
--                    className="shrink-0 rounded p-1 text-faint opacity-0 hover:text-ink group-hover:opacity-100"
--                    onClick={async () => {
--                      const name = await askText(t('ui.presetName'), p.name)
--                      if (name) void renamePreset(p.id, name)
--                    }}
--                    title={t('ui.rename')}
--                    aria-label={t('ui.rename')}
 +              {groups.map((group, groupIndex) => {
 +                const row = (
 +                  p: (typeof presets)[number],
@@ -10356,6 +10741,17 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b0
 +                    className={cn('group gap-1', inFolder && 'pl-4')}
 +                    onTap={() => choose(p.id)}
                    >
+-                    <span className="truncate">{p.name}</span>
+-                  </div>
+-                  <button
+-                    className="shrink-0 rounded p-1 text-faint opacity-0 hover:text-ink group-hover:opacity-100"
+-                    onClick={async () => {
+-                      const name = await askText(t('ui.presetName'), p.name)
+-                      if (name) void renamePreset(p.id, name)
+-                    }}
+-                    title={t('ui.rename')}
+-                    aria-label={t('ui.rename')}
+-                  >
 -                    <Pencil size={12} />
 -                  </button>
 -                  {presets.length > 1 && (
@@ -10932,7 +11328,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b0
                  <MenuItem
                    icon={<Copy size={13} />}
                    label={t('ui.duplicate')}
-@@ -1005,6 +1381,47 @@ const SceneCard = memo(function SceneCard({
+@@ -1005,6 +1381,58 @@ const SceneCard = memo(function SceneCard({
                      {scene.name}
                    </div>
                  )}
@@ -10966,6 +11362,17 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b0
 +                    )}
 +                  >
 +                    <ImagePlus size={10} /> {t('ui.customSceneI2iBadge')}
++                    {scene.img2img.mask && ` · ${t('ui.customSceneInpaintBadge')}`}
++                  </div>
++                )}
++                {/* [custom] 씬별 인물 수 */}
++                {scene.characters && scene.characters.length > 0 && (
++                  <div
++                    className="mt-0.5 flex w-fit items-center gap-1 rounded bg-violet-600/90 px-1 text-[10.5px] font-medium leading-4 text-white"
++                    title={scene.characters.map((c) => c.prompt).join('\n')}
++                  >
++                    <UsersRound size={10} />{' '}
++                    {t('ui.customSceneCharactersBadgeValue', scene.characters.length)}
 +                  </div>
 +                )}
 +                {/* [custom] 씬 메모 — 어떤 장면인지 한눈에 */}
@@ -10980,7 +11387,7 @@ index ec22c6046b43a59cbc561ca83aa95b8fe09bea7a..1cc75e9d4ffcb71900d75dcb2849d2b0
                </div>
                {/* 예약 +/- */}
                <div
-@@ -1052,12 +1469,52 @@ const SceneCard = memo(function SceneCard({
+@@ -1052,12 +1480,52 @@ const SceneCard = memo(function SceneCard({
          <ContextMenuItem onSelect={() => void renameScene()}>
            <Pencil size={13} /> {t('ui.rename')}
          </ContextMenuItem>
@@ -12331,10 +12738,10 @@ index 0000000000000000000000000000000000000000..0613e8c3db57ca1e9572c87255b4112c
 +}
 diff --git a/src/renderer/src/lib/custom-watch-generation.ts b/src/renderer/src/lib/custom-watch-generation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6f2c2ac74dc809a5163aec56bb298c44aa29a3a
+index 0000000000000000000000000000000000000000..8e19d9341af7e23316f0d6e97ffaff269e98035f
 --- /dev/null
 +++ b/src/renderer/src/lib/custom-watch-generation.ts
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,146 @@
 +import type {
 +  GenerationRequest,
 +  QueueItem,
@@ -12349,6 +12756,10 @@ index 0000000000000000000000000000000000000000..d6f2c2ac74dc809a5163aec56bb298c4
 +export interface WatchJob {
 +  scene: string
 +  request: GenerationRequest
++  /** 인페인트(마스크)로 뽑는 씬 */
++  inpaint?: boolean
++  /** 씬별 캐릭터 프롬프트로 보내는 인물 수 */
++  characters?: number
 +}
 +
 +export interface WatchGenerationDeps {
@@ -12378,12 +12789,15 @@ index 0000000000000000000000000000000000000000..d6f2c2ac74dc809a5163aec56bb298c4
 +    failed: tracked.filter(
 +      (s) => s.state !== 'generated' && s.state !== 'queued' && s.state !== 'generating'
 +    ).length,
-+    scenes: tracked.map(({ scene, state, reason, tries, image }) => ({
++    scenes: tracked.map(({ scene, state, reason, tries, image, inpaint, characters, warning }) => ({
 +      scene,
 +      state,
 +      tries,
 +      ...(reason ? { reason } : {}),
-+      ...(image ? { image } : {})
++      ...(image ? { image } : {}),
++      ...(inpaint ? { inpaint } : {}),
++      ...(characters ? { characters } : {}),
++      ...(warning ? { warning } : {})
 +    }))
 +  }
 +}
@@ -12398,6 +12812,8 @@ index 0000000000000000000000000000000000000000..d6f2c2ac74dc809a5163aec56bb298c4
 +  const tracked: Tracked[] = jobs.map((job) => ({
 +    scene: job.scene,
 +    request: job.request,
++    ...(job.inpaint ? { inpaint: true } : {}),
++    ...(job.characters ? { characters: job.characters } : {}),
 +    id: null,
 +    state: 'queued',
 +    tries: 0
@@ -12451,6 +12867,7 @@ index 0000000000000000000000000000000000000000..d6f2c2ac74dc809a5163aec56bb298c4
 +      else if (item.state === 'done') {
 +        scene.state = 'generated'
 +        if (item.filePath) scene.image = baseName(item.filePath)
++        if (item.warning) scene.warning = item.warning
 +      } else if (item.state === 'cancelled') {
 +        scene.state = 'cancelled'
 +        scene.reason = item.error ?? deps.haltReason() ?? ''
@@ -13314,10 +13731,10 @@ index 0000000000000000000000000000000000000000..586b2083b2781ba53c25c573a80dcbb9
 +  }
 +})
 diff --git a/src/renderer/src/stores/scenes-store.ts b/src/renderer/src/stores/scenes-store.ts
-index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b2214c346 100644
+index 7edbfbb0004cf4774d2461aa35cb9570102797aa..c57ad586660ee86ab5222e50d1dc9dfe540e94cc 100644
 --- a/src/renderer/src/stores/scenes-store.ts
 +++ b/src/renderer/src/stores/scenes-store.ts
-@@ -1,13 +1,40 @@
+@@ -1,13 +1,41 @@
 +import { runWatchGeneration } from '../lib/custom-watch-generation'
  import { create } from 'zustand'
  import { applySceneRequest } from '@shared/scene-request'
@@ -13332,6 +13749,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
 +import type {
 +  GenerationRequest,
 +  Scene,
++  SceneCharacter,
 +  SceneCast,
 +  SceneImage,
 +  ScenePreset,
@@ -13359,7 +13777,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
  const PAGE = 80 // 씬 상세 이미지 페이지 크기 (수만 장 대비: 한 번에 전부 로드 금지)
  let reserving = false
  let loadSeq = 0 // load() 비동기 응답 순서 보장용
-@@ -33,12 +60,34 @@ interface ScenesState {
+@@ -33,12 +61,34 @@ interface ScenesState {
  
    loadPresets: () => Promise<void>
    setActivePreset: (id: number) => Promise<void>
@@ -13394,7 +13812,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
  
    load: () => Promise<void>
    select: (id: number | null) => void
-@@ -76,6 +125,8 @@ interface ScenesState {
+@@ -76,6 +126,8 @@ interface ScenesState {
    /** 예약 수 직접 지정 — 배지 숫자를 클릭해 입력 (배치 단위 증감과 달리 입력값 그대로) */
    setReserve: (id: number, count: number) => Promise<void>
    adjustReserveAll: (delta: number) => Promise<void>
@@ -13403,7 +13821,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    clearReserveAll: () => Promise<void>
  
    // 편집 모드 일괄
-@@ -102,6 +153,16 @@ interface ScenesState {
+@@ -102,6 +154,18 @@ interface ScenesState {
    /** 프리셋 캐릭터 바인드 (null = 해제) */
    /** 이 씬 1장 바로 생성 (예약 없이 — NAIS2식 즉석 생성) */
    generateOne: (sceneId: number) => Promise<void>
@@ -13415,12 +13833,14 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
 +  setMemo: (id: number, memo: string) => Promise<void>
 +  /** [custom] 씬별 투명 배경 켜기·끄기 */
 +  setTransparent: (id: number, on: boolean) => Promise<void>
++  /** [custom] 씬별 인물 ([]면 끄기) */
++  setCharacters: (id: number, characters: SceneCharacter[]) => Promise<void>
 +  /** [custom] 씬별 레퍼런스 끄기·켜기 */
 +  setReferencesOff: (id: number, off: boolean) => Promise<void>
  }
  
  /**
-@@ -171,10 +232,61 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -171,10 +235,61 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      }
      await get().load()
    },
@@ -13483,7 +13903,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    },
    createPreset: async (name) => {
      const { id } = await window.nais.invoke('scenePresets:create', { name })
-@@ -194,6 +306,44 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -194,6 +309,44 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      set({ presets: ids.map((pid) => byId.get(pid)!).filter(Boolean) })
      await window.nais.invoke('scenePresets:reorder', { ids })
    },
@@ -13528,7 +13948,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    setPresetDefaultResolution: async (id, width, height) => {
      set({
        presets: get().presets.map((p) =>
-@@ -210,7 +360,13 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -210,7 +363,13 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      const { items } = await window.nais.invoke('scenes:list', { presetId })
      void get().refreshReservedTotal() // 예약 총합(전 프리셋)도 함께 갱신
      if (seq !== loadSeq || get().activePresetId !== presetId) return // 더 최신 로드가 있으면 폐기
@@ -13543,7 +13963,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    },
    select: (selectedId) => {
      if (selectedId !== get().selectedId) recordNav() // 마우스 뒤로/앞으로용 히스토리
-@@ -256,7 +412,17 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -256,7 +415,17 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      await get().load()
    },
    update: async (id, patch) => {
@@ -13562,7 +13982,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
      await window.nais.invoke('scenes:update', {
        id,
        patch: {
-@@ -322,6 +488,25 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -322,6 +491,25 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      await window.nais.invoke('scenes:setReserves', { id, reserves })
      void get().refreshReservedTotal()
    },
@@ -13588,7 +14008,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    adjustReserveAll: async (delta) => {
      const castId = get().activeCastId
      const step = delta * (useGenerationStore.getState().batchCount || 1)
-@@ -402,8 +587,14 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -402,8 +590,14 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
        scenes: get().scenes.map((s) =>
          s.id === sceneId
            ? s.hasFavorite
@@ -13605,7 +14025,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
            : s
        )
      }),
-@@ -447,6 +638,8 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -447,6 +641,8 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      // 씬 상세의 명시적 삭제 — 파일까지 삭제 (히스토리 삭제와 달리)
      await window.nais.invoke('images:delete', { id: imageId, deleteFile: true })
      void gen.refreshHistory()
@@ -13614,7 +14034,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    },
    setFavoritesOnly: (v) => {
      if (v === get().favoritesOnly) return
-@@ -506,6 +699,53 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
+@@ -506,6 +702,62 @@ export const useScenesStore = create<ScenesState>((set, get) => ({
      if (blocked) toast(blocked, 'error')
    },
  
@@ -13658,6 +14078,15 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
 +    await window.nais.invoke('custom:sceneTransparent', { id, on })
 +  },
 +
++  setCharacters: async (id, characters) => {
++    set((st) => ({
++      scenes: st.scenes.map((s) =>
++        s.id === id ? { ...s, characters: characters.length > 0 ? characters : undefined } : s
++      )
++    }))
++    await window.nais.invoke('custom:sceneCharacters', { id, characters })
++  },
++
 +  setReferencesOff: async (id, off) => {
 +    set((st) => ({
 +      scenes: st.scenes.map((s) => (s.id === id ? { ...s, referencesOff: off || undefined } : s))
@@ -13668,7 +14097,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
    // ── 출연(Cast) ──────────────────────────────────────────
    casts: [],
    activeCastId: localStorage.getItem('scene_active_cast') ?? '',
-@@ -602,6 +842,63 @@ export async function loadCasts(): Promise<void> {
+@@ -602,6 +854,66 @@ export async function loadCasts(): Promise<void> {
    if (st.activeCastId && !st.casts.some((c) => c.id === st.activeCastId)) st.setActiveCast('')
  }
  
@@ -13710,7 +14139,10 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
 +      .filter((scene) => wanted.has(scene.id))
 +      .map((scene) => ({
 +        scene: scene.name,
-+        request: { ...applySceneRequest(base, scene), seed: sceneSeed(0) }
++        request: { ...applySceneRequest(base, scene), seed: sceneSeed(0) },
++        // [custom] 결과 파일에 인페인트·인물 수를 같이 적는다
++        ...(scene.img2img?.mask ? { inpaint: true } : {}),
++        ...(scene.characters?.length ? { characters: scene.characters.length } : {})
 +      }))
 +    if (jobs.length > 0) toast(t('ui.customWatchAutoGenStartedValue', jobs.length), 'info')
 +    const done = await runWatchGeneration(jobs, {
@@ -13732,7 +14164,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..2f7c821af60f4487c1b90697eea92e8b
  /**
   * 씬 생성 완료 이벤트 바인딩 (목록 썸네일/개수 + 열린 상세 이미지 갱신).
   * 대량 배치 시 이벤트가 쏟아지므로 디바운스로 DB 부하·리렌더를 줄인다.
-@@ -627,9 +924,111 @@ export function bindSceneEvents(): () => void {
+@@ -627,9 +939,111 @@ export function bindSceneEvents(): () => void {
      // Reservation-only changes must not increment image counts or replace thumbnails.
      void useScenesStore.getState().load()
    })
@@ -14202,10 +14634,10 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..086c9d02a139d15f482e2e7f8f24d27dd87223ce 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..a9a12cea5df255cac59e65fa85c6efa5e247153a 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
-@@ -180,6 +180,306 @@ export const EN = {
+@@ -180,6 +180,321 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -14372,6 +14804,21 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..086c9d02a139d15f482e2e7f8f24d27d
 +    'The i2i source scene has no image: {0} — generate that scene first',
 +  'ui.customSceneI2iFileMissingValue': 'i2i source image file not found: {0}',
 +  'ui.customSceneI2iBadImageValue': 'Cannot read the i2i source image: {0}',
++  'ui.customSceneI2iMaskMissingValue': 'Inpaint mask file not found: {0}',
++  'ui.customSceneI2iBadMaskValue': 'Cannot read the inpaint mask: {0}',
++  'ui.customSceneI2iMaskResizedValue':
++    'The mask size ({0}) differs from the source ({1}), so it was stretched to the source size',
++  'ui.customSceneInpaintBadge': 'inpaint',
++  'ui.customSceneCharactersBadgeValue': '{0} chars',
++  'ui.customSceneCharacters': 'Characters',
++  'ui.customSceneCharactersHint':
++    'This scene uses the characters below instead of the sidebar characters',
++  'ui.customSceneCharacterAdd': 'Add character',
++  'ui.customSceneCharacterRemoveValue': 'Remove character {0}',
++  'ui.customSceneCharacterNameValue': 'Character {0}',
++  'ui.customSceneCharacterNegativeValue': 'Character {0} negative',
++  'ui.customSceneCharactersPositions': 'Set positions',
++  'ui.customSceneCharactersPositionsHint': 'Off: NAI chooses positions. On: drag the dots',
 +  'ui.customSceneReferencesOffBadge': 'Refs off',
 +  'ui.customSceneReferencesOffHint':
 +    'This scene sends no Precise Reference (and pays no reference cost).',
@@ -14512,7 +14959,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..086c9d02a139d15f482e2e7f8f24d27d
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +619,7 @@ export const EN = {
+@@ -319,6 +634,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -14521,10 +14968,10 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..086c9d02a139d15f482e2e7f8f24d27d
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..d748cb70868be480b6f874309f2591f15932d735 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..93dbe50ecc007e9372115a84505be216bb35e01d 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
-@@ -178,6 +178,299 @@ export const KO = {
+@@ -178,6 +178,312 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -14686,6 +15133,19 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..d748cb70868be480b6f874309f2591f1
 +  'ui.customSceneI2iNoImageValue': 'i2i 원본 씬에 그림이 없습니다: {0} — 그 씬을 먼저 뽑아 주세요',
 +  'ui.customSceneI2iFileMissingValue': 'i2i 원본 그림 파일이 없습니다: {0}',
 +  'ui.customSceneI2iBadImageValue': 'i2i 원본 그림을 읽을 수 없습니다: {0}',
++  'ui.customSceneI2iMaskMissingValue': '인페인트 마스크 파일이 없습니다: {0}',
++  'ui.customSceneI2iBadMaskValue': '인페인트 마스크를 읽을 수 없습니다: {0}',
++  'ui.customSceneI2iMaskResizedValue': '마스크 크기({0})가 원본({1})과 달라 원본 크기로 늘렸습니다',
++  'ui.customSceneInpaintBadge': 'inpaint',
++  'ui.customSceneCharactersBadgeValue': '인물{0}',
++  'ui.customSceneCharacters': '인물',
++  'ui.customSceneCharactersHint': '이 씬은 사이드바 캐릭터 대신 아래 인물들로 뽑습니다',
++  'ui.customSceneCharacterAdd': '인물 추가',
++  'ui.customSceneCharacterRemoveValue': '인물 {0} 빼기',
++  'ui.customSceneCharacterNameValue': '인물 {0}',
++  'ui.customSceneCharacterNegativeValue': '인물 {0} 네거티브',
++  'ui.customSceneCharactersPositions': '위치 직접 잡기',
++  'ui.customSceneCharactersPositionsHint': '끄면 위치는 NAI가 고릅니다. 켜면 점을 끌어 옮깁니다',
 +  'ui.customSceneReferencesOffBadge': '레퍼 끔',
 +  'ui.customSceneReferencesOffHint':
 +    '이 씬은 정밀 레퍼런스를 보내지 않습니다 (레퍼런스 비용도 들지 않음).',
@@ -14824,7 +15284,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..d748cb70868be480b6f874309f2591f1
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +606,7 @@ export const KO = {
+@@ -313,6 +619,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -14833,10 +15293,10 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..d748cb70868be480b6f874309f2591f1
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..0f8fa31b0cf3534d4b615449cc3b1a3b37e0ce98 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..a10061da7cb8d0c013dd1647d01cf37bcc719af0 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
-@@ -176,6 +176,287 @@ export const ZH_CN = {
+@@ -176,6 +176,300 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -14993,6 +15453,19 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..0f8fa31b0cf3534d4b615449cc3b1a3b
 +  'ui.customSceneI2iNoImageValue': 'i2i 原图场景没有图片：{0} — 请先生成该场景',
 +  'ui.customSceneI2iFileMissingValue': '找不到 i2i 原图文件：{0}',
 +  'ui.customSceneI2iBadImageValue': '无法读取 i2i 原图：{0}',
++  'ui.customSceneI2iMaskMissingValue': '找不到重绘蒙版文件：{0}',
++  'ui.customSceneI2iBadMaskValue': '无法读取重绘蒙版：{0}',
++  'ui.customSceneI2iMaskResizedValue': '蒙版尺寸（{0}）与原图（{1}）不同，已拉伸到原图尺寸',
++  'ui.customSceneInpaintBadge': 'inpaint',
++  'ui.customSceneCharactersBadgeValue': '人物{0}',
++  'ui.customSceneCharacters': '人物',
++  'ui.customSceneCharactersHint': '此场景使用下方人物，而不是侧栏角色',
++  'ui.customSceneCharacterAdd': '添加人物',
++  'ui.customSceneCharacterRemoveValue': '移除人物 {0}',
++  'ui.customSceneCharacterNameValue': '人物 {0}',
++  'ui.customSceneCharacterNegativeValue': '人物 {0} 负面',
++  'ui.customSceneCharactersPositions': '手动设置位置',
++  'ui.customSceneCharactersPositionsHint': '关闭时由 NAI 选择位置，开启后拖动圆点',
 +  'ui.customSceneReferencesOffBadge': '参考关',
 +  'ui.customSceneReferencesOffHint': '此场景不发送精确参考（也不产生参考费用）。',
 +  'ui.customFragmentNegativeSet': '指定负面配对',
@@ -15124,7 +15597,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..0f8fa31b0cf3534d4b615449cc3b1a3b
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +591,7 @@ export const ZH_CN = {
+@@ -310,6 +604,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -15133,10 +15606,10 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..0f8fa31b0cf3534d4b615449cc3b1a3b
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95dddd4099 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..732af773870470329f6226f16f5f1b3cee30efca 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
-@@ -135,12 +135,45 @@ export interface QueueItem {
+@@ -135,12 +135,47 @@ export interface QueueItem {
    filePath?: string
    /** 전이성 오류(429/5xx 등)로 백오프 대기 중 — state는 'generating' 유지, UI 안내용 */
    retrying?: boolean
@@ -15144,6 +15617,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
 +  accountId?: string
 +  /** [custom] 동시 생성: 이 항목을 뽑는(뽑은) 계정 */
 +  laneAccountId?: string
++  /** [custom] 뽑기는 했지만 알려 둘 것 (예: 인페인트 마스크 크기를 원본에 맞춤) */
++  warning?: string
 +}
 +
 +/** [custom] 여러 계정으로 동시 생성 설정 — target: 새 항목을 보낼 계정 (null = 자동) */
@@ -15182,7 +15657,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
  }
  
  /** Anlas 가드가 요청을 막아 큐를 멈춤 — reason은 사용자에게 보일 이유, stopped는 함께 멈춘 대기 항목 수 */
-@@ -221,6 +254,22 @@ export interface ListFolder {
+@@ -221,6 +256,22 @@ export interface ListFolder {
  }
  export type CharacterFolder = ListFolder
  
@@ -15205,7 +15680,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
  /** 무채색 테마에 어울리는 채도 낮은 폴더 색 프리셋 */
  export const FOLDER_COLORS = [
    '#c47a72', // red
-@@ -256,6 +305,11 @@ export interface HistoryItem {
+@@ -256,6 +307,11 @@ export interface HistoryItem {
    kind: string
    seed: number | null
    createdAt: string
@@ -15217,7 +15692,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
  }
  
  /** 디렉터 툴 (augment-image req_type) */
-@@ -437,6 +491,28 @@ export interface Scene {
+@@ -437,6 +493,40 @@ export interface Scene {
    imageCount: number
    /** 즐겨찾기 보유 여부 — 카드 낙관적 썸네일 교체 억제용 (즐겨찾기가 썸네일 고정) */
    hasFavorite: boolean
@@ -15233,6 +15708,16 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
 +  referencesOff?: boolean
 +  /** [custom] 씬별 i2i — 있으면 이 그림을 원본으로 i2i 생성 (없으면 t2i) */
 +  img2img?: SceneImg2Img
++  /** [custom] 씬별 캐릭터 프롬프트 — 있으면 사이드바 캐릭터 대신 이 인물들로 보낸다 */
++  characters?: SceneCharacter[]
++}
++
++/** [custom] 씬별 캐릭터 프롬프트 한 명. x·y(0~1)가 없으면 위치는 NAI에 맡긴다 */
++export interface SceneCharacter {
++  prompt: string
++  negativePrompt: string
++  x?: number
++  y?: number
 +}
 +
 +/**
@@ -15243,10 +15728,12 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
 +  source: string
 +  strength: number
 +  noise: number
++  /** 인페인트 마스크 그림의 절대 경로 — 흰색 = 다시 그릴 곳, 검은색 = 그대로 둘 곳 */
++  mask?: string
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +578,277 @@ export interface RecoverableBackup {
+@@ -502,7 +592,283 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -15275,6 +15762,12 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
 +  tries: number
 +  /** 뽑힌 그림 파일 이름 */
 +  image?: string
++  /** 인페인트(마스크)로 뽑은 씬 */
++  inpaint?: boolean
++  /** 씬별 캐릭터 프롬프트로 보낸 인물 수 */
++  characters?: number
++  /** 뽑기는 했지만 알려 둘 것 */
++  warning?: string
 +}
 +
 +/** [custom] 감시 폴더 자동 생성의 진행·결과 — 결과 파일의 `generation` */
@@ -15524,7 +16017,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +974,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +994,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -15549,7 +16042,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +1031,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +1051,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -15559,7 +16052,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -797,6 +1162,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1182,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -15569,7 +16062,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1199,70 @@ export interface IpcInvokeMap {
+@@ -831,14 +1219,72 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -15630,6 +16123,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
 +  }
 +  /** [custom] 씬별 투명 배경 켜기·끄기 */
 +  'custom:sceneTransparent': { req: { id: number; on: boolean }; res: void }
++  /** [custom] 씬별 캐릭터 프롬프트 넣기 ([]면 끄기) */
++  'custom:sceneCharacters': { req: { id: number; characters: SceneCharacter[] }; res: void }
 +  /** [custom] 미생성인 씬이 바뀌기 전 내용 — 바뀐 태그를 노랗게 칠하는 기준 (없으면 null) */
 +  'custom:sceneBase': {
 +    req: { id: number }
@@ -15642,7 +16137,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1367,13 @@ export interface IpcEventMap {
+@@ -943,6 +1389,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -15656,7 +16151,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..eaffe1b93e09003314f69e4160a77b95
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1390,14 @@ export interface IpcEventMap {
+@@ -959,6 +1412,14 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -19596,22 +20091,24 @@ index 0000000000000000000000000000000000000000..1038162dd1dfca52f70efd3389860dd4
 +})
 diff --git a/tests/custom-scene-i2i.integration.ts b/tests/custom-scene-i2i.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..c155d622f7305ee03208b67f3ecd53da4565af83
+index 0000000000000000000000000000000000000000..258055353a8e1a3a3666016581d7bb0608da7f16
 --- /dev/null
 +++ b/tests/custom-scene-i2i.integration.ts
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,431 @@
 +import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 +import { tmpdir } from 'os'
 +import { join } from 'path'
 +import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-+import { resolveI2iFile, withSceneImg2Img } from '../src/main/custom/scene-i2i'
++import { resolveI2iFile, withSceneCharacters, withSceneImg2Img } from '../src/main/custom/scene-i2i'
 +import { closeDb, getDb, initDb } from '../src/main/db'
-+import { parseImg2Img, parseSceneImport } from '../src/main/scenes/import-formats'
++import { parseCharacters, parseImg2Img, parseSceneImport } from '../src/main/scenes/import-formats'
 +import {
 +  applyImportedScenes,
 +  createPreset,
++  getSceneCharacters,
 +  getSceneImg2Img,
-+  listScenes
++  listScenes,
++  setSceneTransparent
 +} from '../src/main/scenes/repo'
 +import sharp from '../src/main/sharp'
 +import type { GenerationRequest } from '../src/shared/types'
@@ -19759,7 +20256,7 @@ index 0000000000000000000000000000000000000000..c155d622f7305ee03208b67f3ecd53da
 +    const [s101, s102] = listScenes(preset)
 +    addImage(s101.id, await picture('old.webp', 64, 96), 1) // 즐겨찾기 = 대표
 +    addImage(s101.id, await picture('new.webp', 128, 64))
-+    const out = await withSceneImg2Img(request(s102.id), idle)
++    const { request: out } = await withSceneImg2Img(request(s102.id), idle)
 +    expect(out.source?.strength).toBe(0.45)
 +    expect(out.source?.noise).toBe(0.05)
 +    expect([out.width, out.height]).toEqual([64, 96])
@@ -19767,9 +20264,9 @@ index 0000000000000000000000000000000000000000..c155d622f7305ee03208b67f3ecd53da
 +    expect([meta.format, meta.width, meta.height]).toEqual(['png', 64, 96])
 +
 +    // i2i 칸이 없는 씬·이미 원본을 고른 요청은 그대로
-+    expect(await withSceneImg2Img(request(s101.id), idle)).toEqual(request(s101.id))
++    expect((await withSceneImg2Img(request(s101.id), idle)).request).toEqual(request(s101.id))
 +    const chosen = { ...request(s102.id), source: { imageBase64: 'x', strength: 0.7, noise: 0 } }
-+    expect(await withSceneImg2Img(chosen, idle)).toBe(chosen)
++    expect((await withSceneImg2Img(chosen, idle)).request).toBe(chosen)
 +  })
 +
 +  it('uses a file path source and reports missing sources', async () => {
@@ -19792,7 +20289,7 @@ index 0000000000000000000000000000000000000000..c155d622f7305ee03208b67f3ecd53da
 +      )!
 +    )
 +    const [a, b, c, d] = listScenes(preset)
-+    expect((await withSceneImg2Img(request(a.id), idle)).width).toBe(96)
++    expect((await withSceneImg2Img(request(a.id), idle)).request.width).toBe(96)
 +    await expect(withSceneImg2Img(request(b.id), idle)).rejects.toThrow(/none\.png/)
 +    await expect(withSceneImg2Img(request(c.id), idle)).rejects.toThrow(/없는씬/)
 +    // 205는 그림이 없고 뽑는 중도 아니다
@@ -19833,6 +20330,200 @@ index 0000000000000000000000000000000000000000..c155d622f7305ee03208b67f3ecd53da
 +        5
 +      )
 +    ).rejects.toThrow(/1/)
++  })
++})
++
++describe('custom: scene inpaint mask', () => {
++  it('reads the mask path, allows strength 1 with a mask and stores it as a change', () => {
++    expect(parseImg2Img({ source: '1', mask: 'F:\\m.png', strength: 1 })).toEqual({
++      source: '1',
++      strength: 1,
++      noise: 0,
++      mask: 'F:\\m.png'
++    })
++    expect(parseImg2Img({ source: '1', strength: 1 })?.strength).toBe(0.99)
++    const preset = createPreset('춤')
++    applyImportedScenes(
++      preset,
++      parseSceneImport(json([{ name: 'D2', prompt: 'a', img2img: { source: '1' } }]))!
++    )
++    const [d2] = listScenes(preset)
++    const masked = applyImportedScenes(
++      preset,
++      parseSceneImport(
++        json([{ name: 'D2', prompt: 'a', img2img: { source: '1', mask: 'F:\\m.png' } }])
++      )!
++    )
++    expect(masked.sceneIds).toEqual([d2.id])
++    expect(listScenes(preset)[0].img2img?.mask).toBe('F:\\m.png')
++  })
++
++  it('sends the mask with the source, stretches a wrong-size mask and keeps alpha for transparent scenes', async () => {
++    const preset = createPreset('춤')
++    const src = await picture('d1.webp', 64, 96)
++    const dir = join(environment.directory, 'pics')
++    const maskPath = join(dir, 'mask.png')
++    writeFileSync(
++      maskPath,
++      await sharp({ create: { width: 32, height: 48, channels: 3, background: '#000' } })
++        .composite([
++          {
++            input: await sharp({
++              create: { width: 16, height: 16, channels: 3, background: '#fff' }
++            })
++              .png()
++              .toBuffer(),
++            left: 0,
++            top: 0
++          }
++        ])
++        .png()
++        .toBuffer()
++    )
++    applyImportedScenes(
++      preset,
++      parseSceneImport(
++        json([
++          { name: 'D2', prompt: 'a', img2img: { source: src, mask: maskPath, strength: 1 } },
++          { name: 'D3', prompt: 'b', img2img: { source: src, mask: join(dir, 'none.png') } }
++        ])
++      )!
++    )
++    const [d2, d3] = listScenes(preset)
++    const out = await withSceneImg2Img(request(d2.id), idle)
++    expect(out.request.source?.strength).toBe(1)
++    expect(out.warning).toMatch(/32×48/)
++    const mask = await sharp(Buffer.from(out.request.source!.maskBase64!, 'base64'))
++      .raw()
++      .toBuffer({ resolveWithObject: true })
++    expect([mask.info.width, mask.info.height]).toEqual([64, 96])
++    expect(mask.data[0]).toBeGreaterThan(200) // 왼쪽 위 = 흰색 (다시 그릴 곳)
++    expect(mask.data[(95 * 64 + 63) * mask.info.channels]).toBeLessThan(50)
++    await expect(withSceneImg2Img(request(d3.id), idle)).rejects.toThrow(/none\.png/)
++
++    // 투명 배경 씬은 원본의 투명을 살린다
++    const clear = join(dir, 'clear.png')
++    writeFileSync(
++      clear,
++      await sharp({
++        create: { width: 64, height: 64, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
++      })
++        .png()
++        .toBuffer()
++    )
++    applyImportedScenes(
++      preset,
++      parseSceneImport(json([{ name: 'T', prompt: 'c', img2img: { source: clear } }]))!
++    )
++    const t = listScenes(preset).find((s) => s.name === 'T')!
++    const opaque = await withSceneImg2Img(request(t.id), idle)
++    expect(
++      (await sharp(Buffer.from(opaque.request.source!.imageBase64, 'base64')).metadata()).hasAlpha
++    ).toBe(false)
++    setSceneTransparent(t.id, true)
++    const kept = await withSceneImg2Img(request(t.id), idle)
++    expect(
++      (await sharp(Buffer.from(kept.request.source!.imageBase64, 'base64')).metadata()).hasAlpha
++    ).toBe(true)
++  })
++})
++
++describe('custom: scene characters', () => {
++  it('reads characters with positions, drops empty ones and limits to six', () => {
++    expect(
++      parseCharacters([
++        { prompt: ' girl, white hair ', negativePrompt: 'fingering', x: 0.3, y: 0.5 },
++        { prompt: 'girl, black hair', x: 1.4 },
++        { prompt: '' },
++        'x'
++      ])
++    ).toEqual([
++      { prompt: 'girl, white hair', negativePrompt: 'fingering', x: 0.3, y: 0.5 },
++      { prompt: 'girl, black hair', negativePrompt: '' }
++    ])
++    expect(parseCharacters(null)).toEqual([])
++    expect(parseCharacters(undefined)).toBeUndefined()
++    expect(
++      parseCharacters(Array.from({ length: 8 }, (_, i) => ({ prompt: `p${i}` })))
++    ).toHaveLength(6)
++    expect(parseCharacters([{ prompt: 'a', x: 0.1234, y: -1 }])).toEqual([
++      { prompt: 'a', negativePrompt: '', x: 0.123, y: 0 }
++    ])
++  })
++
++  it('stores characters per scene, marks changes and turns them off', () => {
++    const preset = createPreset('3P')
++    const chars = [
++      { prompt: 'girl, white hair', negativePrompt: 'fingering', x: 0.3, y: 0.5 },
++      { prompt: 'girl, black hair', negativePrompt: 'vaginal', x: 0.7, y: 0.5 },
++      { prompt: '1boy', negativePrompt: '', x: 0.5, y: 0.9 }
++    ]
++    applyImportedScenes(
++      preset,
++      parseSceneImport(json([{ name: '58', prompt: 'a', characters: chars }]))!
++    )
++    const [s58] = listScenes(preset)
++    expect(s58.characters).toEqual(chars)
++    expect(
++      applyImportedScenes(
++        preset,
++        parseSceneImport(json([{ name: '58', prompt: 'a', characters: chars }]))!
++      ).sceneIds
++    ).toEqual([])
++    expect(
++      applyImportedScenes(preset, parseSceneImport(json([{ name: '58', prompt: 'a' }]))!).sceneIds
++    ).toEqual([])
++    expect(getSceneCharacters(s58.id)).toHaveLength(3)
++    const moved = applyImportedScenes(
++      preset,
++      parseSceneImport(
++        json([
++          { name: '58', prompt: 'a', characters: [{ ...chars[0], x: 0.1 }, chars[1], chars[2]] }
++        ])
++      )!
++    )
++    expect(moved.sceneIds).toEqual([s58.id])
++    expect(
++      applyImportedScenes(preset, parseSceneImport(json([{ name: '58', characters: [] }]))!)
++        .sceneIds
++    ).toEqual([s58.id])
++    expect(getSceneCharacters(s58.id)).toEqual([])
++    expect(listScenes(preset)[0].characters).toBeUndefined()
++  })
++
++  it('sends the scene characters instead of the sidebar ones, with positions when given', () => {
++    const preset = createPreset('3P')
++    applyImportedScenes(
++      preset,
++      parseSceneImport(
++        json([
++          {
++            name: '58',
++            prompt: 'a',
++            characters: [{ prompt: 'A', x: 0.3, y: 0.5 }, { prompt: 'B' }]
++          },
++          { name: '59', prompt: 'b', characters: [{ prompt: 'A' }, { prompt: 'B' }] },
++          { name: '60', prompt: 'c' }
++        ])
++      )!
++    )
++    const [s58, s59, s60] = listScenes(preset)
++    const sidebar = {
++      ...request(s58.id),
++      characterPrompts: [{ prompt: 'sidebar', negativePrompt: '', enabled: true }],
++      useCoords: false
++    } as GenerationRequest
++    const a = withSceneCharacters(sidebar)
++    expect(a.characterPrompts).toEqual([
++      { prompt: 'A', negativePrompt: '', enabled: true, center: { x: 0.3, y: 0.5 } },
++      { prompt: 'B', negativePrompt: '', enabled: true }
++    ])
++    expect(a.useCoords).toBe(true)
++    expect(withSceneCharacters({ ...sidebar, sceneId: s59.id }).useCoords).toBe(false)
++    expect(withSceneCharacters({ ...sidebar, sceneId: s60.id })).toEqual({
++      ...sidebar,
++      sceneId: s60.id
++    })
 +  })
 +})
 diff --git a/tests/custom-scene-memo.integration.ts b/tests/custom-scene-memo.integration.ts
@@ -21893,10 +22584,10 @@ index 0000000000000000000000000000000000000000..3de6244491857b85a1e9fa175d4af366
 +})
 diff --git a/tests/custom-watch-generation.test.ts b/tests/custom-watch-generation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9763f739bd2fdc26a07c0b8f5495aa30382b850
+index 0000000000000000000000000000000000000000..21b67caec3fc1edf7805c6ff2c689cf96b0c1b9c
 --- /dev/null
 +++ b/tests/custom-watch-generation.test.ts
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,126 @@
 +import { describe, expect, it } from 'vitest'
 +import type { GenerationRequest, QueueItem, WatchGenerationReport } from '../src/shared/types'
 +import { runWatchGeneration, WATCH_RETRIES } from '../src/renderer/src/lib/custom-watch-generation'
@@ -21948,6 +22639,41 @@ index 0000000000000000000000000000000000000000..e9763f739bd2fdc26a07c0b8f5495aa3
 +    ])
 +    expect(q.reports[0].done).toBe(false)
 +    expect(q.reports.at(-1)?.done).toBe(true)
++  })
++
++  it('notes inpaint, the character count and a warning for each scene', async () => {
++    const q = fakeQueue(['done', 'done'])
++    const enqueue = q.deps.enqueue
++    let first = true
++    const deps = {
++      ...q.deps,
++      // 첫 그림에는 알려 둘 것(마스크 크기 맞춤)이 붙는다
++      status: async () => {
++        const { items } = await q.deps.status()
++        if (first && items[0]) items[0].warning = '마스크 크기를 맞춤'
++        first = false
++        return { items }
++      },
++      enqueue
++    }
++    const result = await runWatchGeneration(
++      [
++        { scene: 'D2', request: REQ, inpaint: true },
++        { scene: '58', request: REQ, characters: 3 }
++      ],
++      deps
++    )
++    expect(result.scenes).toEqual([
++      {
++        scene: 'D2',
++        state: 'generated',
++        tries: 1,
++        image: 'q1.png',
++        inpaint: true,
++        warning: '마스크 크기를 맞춤'
++      },
++      { scene: '58', state: 'generated', tries: 1, image: 'q2.png', characters: 3 }
++    ])
 +  })
 +
 +  it('books a failed scene again', async () => {
