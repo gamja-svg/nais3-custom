@@ -2036,10 +2036,10 @@ index 0000000000000000000000000000000000000000..fe9afd0f4fa0eea8fd6f210345938393
 +}
 diff --git a/src/main/custom/censor.ts b/src/main/custom/censor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d795edaececa79cf25baae48ab25bc6982d5ef5a
+index 0000000000000000000000000000000000000000..fe5389fc8ba5fce0d0f144add7d0f9d788f4442a
 --- /dev/null
 +++ b/src/main/custom/censor.ts
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,370 @@
 +import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 +import { extname } from 'path'
 +import type { CensorOpenResult, CensorSaveResult } from '../../shared/types'
@@ -2382,6 +2382,33 @@ index 0000000000000000000000000000000000000000..d795edaececa79cf25baae48ab25bc69
 +    ).run(copy.id, copy.filePath, row.file_path, result.mask, auto ? 1 : 0)
 +  })()
 +  return { filePath: copy.filePath, sceneId: copy.sceneId ?? null, created: true }
++}
++
++/**
++ * [custom] 씬 복사·되돌리기 — 칠한 기록(원본 경로·마스크·자동칠 표시)을 복사한 그림 행에 옮겨 적는다.
++ * paths = 원래 그림 경로 → 복사한 그림 경로. 원본도 함께 복사했으면 원본 경로를 복사본으로 바꾼다
++ * (지우개가 복사본 쪽 원본을 쓰게). 칠한 그림이 아니면 아무것도 하지 않는다.
++ */
++export function copyCensorRecord(
++  from: { id: number; filePath: string },
++  to: { id: number; filePath: string },
++  paths: Map<string, string> = new Map()
++): boolean {
++  const db = censorDb()
++  const saved = db.prepare('SELECT * FROM custom_censor WHERE image_id = ?').get(from.id) as
++    CensorRow | undefined
++  if (!saved || saved.file_path !== from.filePath) return false
++  db.prepare(
++    `INSERT OR REPLACE INTO custom_censor (image_id, file_path, source_path, mask, auto)
++     VALUES (?, ?, ?, ?, ?)`
++  ).run(
++    to.id,
++    to.filePath,
++    paths.get(saved.source_path) ?? saved.source_path,
++    saved.mask,
++    saved.auto
++  )
++  return true
 +}
 diff --git a/src/main/custom/claude-chat.ts b/src/main/custom/claude-chat.ts
 new file mode 100644
@@ -3234,23 +3261,120 @@ index 0000000000000000000000000000000000000000..4893cf1d4f6346ee57b33ab986dd5493
 +  }))
 +  return { outcome, items }
 +}
+diff --git a/src/main/custom/keep-cover.ts b/src/main/custom/keep-cover.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e6942f67e7b9a8ce029a8fc706ff89c53416490
+--- /dev/null
++++ b/src/main/custom/keep-cover.ts
+@@ -0,0 +1,85 @@
++import { getDb } from '../db'
++
++/**
++ * [custom] 다시 뽑아도 대표 유지 (keepCover).
++ *
++ * 씬의 대표 그림은 `즐겨찾기 먼저, 그다음 최신`이다. 즐겨찾기가 없는 씬은 새로 뽑은 그림이 바로 대표가
++ * 되므로, 검열해 둔 그림이 검열 안 된 새 그림에 밀려난다. 뽑기 전에 지금 대표를 즐겨찾기로 고정해 두면
++ * 새 그림은 목록 뒤에 붙고 대표는 그대로다 (setCover와 같은 방식).
++ *
++ * - 요청·씬 JSON·MCP의 `keepCover: true` — 그 씬들만 뽑기 전에 고정한다.
++ * - 프리셋 기본값 (`custom_preset_keep_cover`) — 그 프리셋의 씬은 어느 길로 뽑든 저장 직전에 고정한다.
++ */
++
++let ready: object | null = null
++function db(): ReturnType<typeof getDb> {
++  const database = getDb()
++  if (ready !== database) {
++    database.exec(
++      'CREATE TABLE IF NOT EXISTS custom_preset_keep_cover (preset_id INTEGER PRIMARY KEY)'
++    )
++    ready = database
++  }
++  return database
++}
++
++/** 이 프리셋은 다시 뽑아도 대표를 유지한다 */
++export function isPresetKeepCover(presetId: number): boolean {
++  return (
++    db().prepare('SELECT 1 FROM custom_preset_keep_cover WHERE preset_id = ?').get(presetId) !==
++    undefined
++  )
++}
++
++/** 프리셋 기본값을 켜고 끈다. 지운 프리셋의 줄은 함께 치운다 */
++export function setPresetKeepCover(presetId: number, on: boolean): void {
++  const database = db()
++  database
++    .prepare(
++      'DELETE FROM custom_preset_keep_cover WHERE preset_id NOT IN (SELECT id FROM scene_presets)'
++    )
++    .run()
++  if (on)
++    database
++      .prepare('INSERT OR IGNORE INTO custom_preset_keep_cover (preset_id) VALUES (?)')
++      .run(presetId)
++  else database.prepare('DELETE FROM custom_preset_keep_cover WHERE preset_id = ?').run(presetId)
++}
++
++/** 기본값이 켜진 프리셋 id들 */
++export function keepCoverPresetIds(): number[] {
++  return (
++    db().prepare('SELECT preset_id AS id FROM custom_preset_keep_cover').all() as { id: number }[]
++  ).map((r) => r.id)
++}
++
++/**
++ * 그림이 있는데 즐겨찾기가 없는 씬은 지금 대표(최신 그림)를 즐겨찾기로 고정한다.
++ * 이미 즐겨찾기가 있는 씬은 새 그림이 대표를 빼앗지 못하므로 그대로 둔다. 고정한 씬 id를 돌려준다.
++ */
++export function pinCovers(sceneIds: number[]): number[] {
++  const database = db()
++  const hasFavorite = database.prepare(
++    'SELECT 1 FROM images WHERE scene_id = ? AND favorite = 1 LIMIT 1'
++  )
++  const latest = database.prepare(
++    'SELECT id FROM images WHERE scene_id = ? ORDER BY id DESC LIMIT 1'
++  )
++  const pin = database.prepare('UPDATE images SET favorite = 1 WHERE id = ?')
++  const pinned: number[] = []
++  database.transaction(() => {
++    for (const id of new Set(sceneIds)) {
++      if (hasFavorite.get(id)) continue
++      const row = latest.get(id) as { id: number } | undefined
++      if (!row) continue
++      pin.run(row.id)
++      pinned.push(id)
++    }
++  })()
++  return pinned
++}
++
++/** 저장 직전 — 프리셋 기본값이 켜져 있으면 그 씬의 대표를 고정한다 */
++export function keepCoverBeforeSave(scene: { id: number; presetId: number }): void {
++  if (isPresetKeepCover(scene.presetId)) pinCovers([scene.id])
++}
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2c7c72747
+index 0000000000000000000000000000000000000000..d70b5332c8fbb6b85d9a004bc98f6e6dcf84f415
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,705 @@
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 +import { createServer, type IncomingMessage, type Server } from 'http'
 +import { basename, join } from 'path'
-+import type { QueueStatus, Scene, WatchGenerationReport } from '../../shared/types'
++import type {
++  QueueStatus,
++  Scene,
++  WatchGenerationReport,
++  WatchRequestEvent
++} from '../../shared/types'
 +import { sceneNumberKey } from '../../shared/custom-scene-order'
 +import { getDb } from '../db'
 +import { isMemoryPath } from '../images/storage'
 +import { listPresets, listScenes } from '../scenes/repo'
 +import sharp from '../sharp'
 +import { markAutoCensored } from './censor'
++import { pinCovers } from './keep-cover'
 +import { runWatchRequest } from './top-set'
 +import { importWatchFile } from './watch-folder'
 +
@@ -3275,6 +3399,8 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +  generate: (file: string, presetId: number, sceneIds: number[]) => void
 +  /** 렌더러에 감시 폴더 불러오기처럼 알린다 (화면 새로 읽기) */
 +  imported: (event: ReturnType<typeof importWatchFile>) => void
++  /** [custom] 요청을 처리했다 — 화면이 감시 폴더 요청처럼 새로 읽게 (모아보기는 알리지 않는다) */
++  requestDone?: (event: WatchRequestEvent) => void
 +}
 +
 +interface ToolResult {
@@ -3387,12 +3513,17 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +}
 +
 +/** 요청 파일 한 장을 임시 폴더에 쓰고 감시 폴더 요청과 똑같이 돌린다 */
-+async function runRequest(tmp: string, body: Args): Promise<Record<string, unknown>> {
++async function runRequest(
++  tmp: string,
++  body: Args,
++  done?: (event: WatchRequestEvent) => void
++): Promise<Record<string, unknown>> {
 +  mkdirSync(tmp, { recursive: true })
 +  const name = `${randomUUID()}.request.json`
 +  writeFileSync(join(tmp, name), JSON.stringify(body))
 +  try {
-+    await runWatchRequest(tmp, name)
++    const event = await runWatchRequest(tmp, name)
++    if (done && body.action !== 'contactSheet') done({ ...event, file: 'MCP' })
 +    const result = join(tmp, name.replace('.request.json', '.result.json'))
 +    return existsSync(result)
 +      ? (JSON.parse(readFileSync(result, 'utf8')) as Record<string, unknown>)
@@ -3426,7 +3557,8 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +  ...(s.transparent ? { transparent: true } : {}),
 +  ...(s.referencesOff ? { referencesOff: true } : {}),
 +  ...(s.img2img ? { i2i: s.img2img.mask ? 'inpaint' : 'i2i' } : {}),
-+  ...(s.characters?.length ? { characters: s.characters.length } : {})
++  ...(s.characters?.length ? { characters: s.characters.length } : {}),
++  ...(s.origin ? { origin: s.origin } : {})
 +})
 +
 +export function mcpTools(deps: McpDeps): ToolDef[] {
@@ -3649,7 +3781,11 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +            type: 'object',
 +            description: '씬 JSON 전체 ({ "preset": ..., "scenes": [...] })'
 +          },
-+          generate: { type: 'boolean', description: '바뀐 씬을 바로 뽑기 (기본 false)' }
++          generate: { type: 'boolean', description: '바뀐 씬을 바로 뽑기 (기본 false)' },
++          keepCover: {
++            type: 'boolean',
++            description: '다시 뽑아도 지금 대표 그림을 대표로 둔다 (json 맨 위 keepCover와 같다)'
++          }
 +        },
 +        required: ['json']
 +      },
@@ -3657,7 +3793,9 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +        if (!args.json || typeof args.json !== 'object') return fail('json이 비었습니다')
 +        mkdirSync(tmp, { recursive: true })
 +        const name = `${randomUUID()}.json`
-+        writeFileSync(join(tmp, name), JSON.stringify(args.json))
++        const json =
++          args.keepCover === true ? { ...(args.json as Args), keepCover: true } : args.json
++        writeFileSync(join(tmp, name), JSON.stringify(json))
 +        try {
 +          const event = importWatchFile(tmp, name)
 +          deps.imported(event)
@@ -3683,7 +3821,15 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +        '이미 있는 씬을 지금 프롬프트 그대로 한 장씩 뽑는다 (자동 생성과 같은 길, 30장 한도·Anlas 검사). job을 돌려주니 nais_generation_status로 확인.',
 +      inputSchema: {
 +        type: 'object',
-+        properties: { preset: presetArg, scenes: scenesArg, range: rangeArg },
++        properties: {
++          preset: presetArg,
++          scenes: scenesArg,
++          range: rangeArg,
++          keepCover: {
++            type: 'boolean',
++            description: '새 그림은 목록 뒤에 붙이고 지금 대표 그림을 대표로 둔다 (검열해 둔 씬)'
++          }
++        },
 +        required: ['preset']
 +      },
 +      run: (args) => {
@@ -3694,11 +3840,17 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +        const scenes = pickScenes(listScenes(preset.id), args)
 +        if (scenes.length === 0) return fail('뽑을 씬이 없습니다')
 +        if (scenes.length > 30) return fail(`한 번에 30씬까지입니다 (${scenes.length}씬)`)
++        const kept = args.keepCover === true ? pinCovers(scenes.map((s) => s.id)).length : 0
 +        const job = startGeneration(
 +          preset.id,
 +          scenes.map((s) => s.id)
 +        )
-+        return text({ preset: preset.name, scenes: scenes.map((s) => s.name), job })
++        return text({
++          preset: preset.name,
++          scenes: scenes.map((s) => s.name),
++          job,
++          ...(args.keepCover === true ? { keptCovers: kept } : {})
++        })
 +      }
 +    },
 +    {
@@ -3743,9 +3895,63 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +      }
 +    },
 +    {
++      name: 'nais_copy_scenes',
++      description:
++        '씬을 그림째 다른 프리셋에 복사한다 (원본은 그대로, to 프리셋이 없으면 만듦). 프롬프트·인물·i2i·메모·그림 파일·검열 칠까지 옮기고 복사본에 원래 자리(origin)를 남긴다. 이름은 name 꼴 (기본 {presetShort}_{scene}, 예 한서진_N1_1_195). 같은 이름이 이미 있으면 건너뛴다.',
++      inputSchema: {
++        type: 'object',
++        properties: {
++          to: { type: 'string', description: '복사해 넣을 프리셋 이름' },
++          items: {
++            type: 'array',
++            items: {
++              type: 'object',
++              properties: { preset: presetArg, scenes: scenesArg },
++              required: ['preset', 'scenes']
++            }
++          },
++          images: { type: 'string', enum: ['all', 'cover', 'latest'], description: '기본 all' },
++          name: {
++            type: 'string',
++            description:
++              '복사본 이름 꼴 — {preset}·{presetShort}·{scene} (기본 {presetShort}_{scene})'
++          }
++        },
++        required: ['to', 'items']
++      },
++      run: async (args) => {
++        const result = await runRequest(tmp, { ...args, action: 'copyScenes' }, deps.requestDone)
++        const rest = omit(result, ['file'])
++        return { ...text(rest), ...(result.ok === false ? { isError: true } : {}) }
++      }
++    },
++    {
++      name: 'nais_push_back',
++      description:
++        '복사본 씬의 대표 그림(검열 칠 포함)을 원래 씬 그림 목록에 넣는다. setCover(기본 true)면 원래 씬 대표로. 원래 씬의 다른 그림은 안 지움. 같은 그림을 다시 보내면 그 파일을 고쳐 쓴다. scenes를 안 주면 원래 자리가 있는 씬 전부.',
++      inputSchema: {
++        type: 'object',
++        properties: {
++          preset: { type: 'string', description: '복사본 프리셋 이름' },
++          scenes: scenesArg,
++          setCover: { type: 'boolean' }
++        },
++        required: ['preset']
++      },
++      run: async (args) => {
++        const result = await runRequest(
++          tmp,
++          { ...args, action: 'pushBackToOrigin' },
++          deps.requestDone
++        )
++        const rest = omit(result, ['file'])
++        return { ...text(rest), ...(result.ok === false ? { isError: true } : {}) }
++      }
++    },
++    {
 +      name: 'nais_request',
 +      description:
-+        '감시 폴더 요청 파일과 같은 일을 바로 한다. body = 요청 JSON 그대로 (action: autoGenerate · exportTopSet · contactSheet · clearChanged · setCover · deleteScenes · renameScenes · sortScenes · fragments · autoCensor · censorModel). 결과 파일 내용을 돌려준다. autoCensor·censorModel·deleteScenes는 관리자가 시켰을 때만.',
++        '감시 폴더 요청 파일과 같은 일을 바로 한다. body = 요청 JSON 그대로 (action: autoGenerate · exportTopSet(byOrigin) · contactSheet · clearChanged · setCover · keepCover · copyScenes · pushBackToOrigin · deleteScenes · renameScenes · sortScenes · fragments · autoCensor · censorModel). 결과 파일 내용을 돌려준다. autoCensor·censorModel·deleteScenes는 관리자가 시켰을 때만.',
 +      inputSchema: {
 +        type: 'object',
 +        properties: { body: { type: 'object', description: '요청 JSON ({ "action": ..., ... })' } },
@@ -3753,7 +3959,7 @@ index 0000000000000000000000000000000000000000..9a23eef32311c469f37f8c87af98e1e2
 +      },
 +      run: async (args) => {
 +        if (!args.body || typeof args.body !== 'object') return fail('body가 비었습니다')
-+        const result = await runRequest(tmp, args.body as Args)
++        const result = await runRequest(tmp, args.body as Args, deps.requestDone)
 +        const rest = omit(result, ['file'])
 +        return { ...text(rest), ...(result.ok === false ? { isError: true } : {}) }
 +      }
@@ -4059,6 +4265,451 @@ index 0000000000000000000000000000000000000000..ffb7d9c7be3d44c6eb41a2f1f04f68d3
 +    .prepare('UPDATE custom_preset_folders SET folder = ? WHERE folder = ?')
 +    .run(name, from)
 +}
+diff --git a/src/main/custom/scene-copy.ts b/src/main/custom/scene-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dff2f2f5a49ea2e67d88d9dca2ebba947aa2efc6
+--- /dev/null
++++ b/src/main/custom/scene-copy.ts
+@@ -0,0 +1,439 @@
++import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
++import { basename, extname, join } from 'path'
++import type { ScenePreset, WatchRequestEvent } from '../../shared/types'
++import { getDb } from '../db'
++import { t } from '../i18n'
++import { isMemoryPath, sceneDir } from '../images/storage'
++import {
++  copySceneExtras,
++  createPreset,
++  getSceneImg2Img,
++  getSceneOrigin,
++  listPresets,
++  sceneCoverByName,
++  setSceneImg2Img,
++  setSceneOrigin
++} from '../scenes/repo'
++import { copyCensorRecord } from './censor'
++import { isSceneNegativeOff, setSceneNegativeOff } from './fragment-negatives'
++import { isPathSource } from './scene-i2i'
++
++/**
++ * [custom] 씬 복사·되돌리기 (요청 파일과 MCP가 같이 쓴다).
++ *
++ * - `{ "action": "copyScenes", "to": "프리셋", "items": [{ "preset": "이름", "scenes": ["154", ...] }],
++ *      "images": "all" | "cover" | "latest", "name": "{presetShort}_{scene}" }`
++ *   씬을 그림째 다른 프리셋에 복사한다. 원본은 그대로. to 프리셋이 없으면 만든다.
++ *   복사되는 것: 프롬프트·네거티브·크기·메모·투명·레퍼런스 끔·네거 짝 끔·i2i·인물 칸·미생성 표시,
++ *   그림 파일(새 씬 폴더로 파일째 복사)과 만든 시각·즐겨찾기, 검열 칠 기록(확인 전 자동칠 포함).
++ *   복사본 씬에는 원래 자리(origin)가 남는다. 같은 이름 씬이 이미 있으면 건너뛴다 (두 번 돌려도 겹치지 않게).
++ * - `{ "action": "pushBackToOrigin", "preset": "복사본 프리셋", "scenes": [...], "setCover": true }`
++ *   복사본 씬의 대표 그림(검열 칠 기록 포함)을 원래 씬 그림 목록에 넣는다. setCover면 그 씬 대표로.
++ *   원래 씬의 다른 그림은 지우지 않는다. 같은 그림을 다시 보내면 새로 넣지 않고 그 파일을 고쳐 쓴다.
++ */
++
++type Body = Record<string, unknown>
++const norm = (s: string): string => s.normalize('NFC').trim().toLowerCase()
++const exact = (s: string): string => s.normalize('NFC').trim()
++const safe = (s: string): string => s.replace(/[/\\:*?"<>|]/g, '_').trim()
++
++export const DEFAULT_COPY_NAME = '{presetShort}_{scene}'
++
++function presetByName(name: string, presets: ScenePreset[]): ScenePreset | undefined {
++  return (
++    presets.find((p) => p.name.trim() === name) ?? presets.find((p) => norm(p.name) === norm(name))
++  )
++}
++
++/** 프리셋 이름의 앞 꼭지를 뗀 것 — `주루마블_한서진_N1_1` → `한서진_N1_1` (꼭지가 하나면 그대로) */
++export function presetShort(name: string): string {
++  const parts = name.trim().split('_')
++  return parts.length > 1 ? parts.slice(1).join('_') : name.trim()
++}
++
++/** 복사본 씬 이름 — {preset}·{presetShort}·{scene} */
++export function copyName(template: string, preset: string, scene: string): string {
++  return template
++    .replace(/\{presetShort\}/g, presetShort(preset))
++    .replace(/\{preset\}/g, preset.trim())
++    .replace(/\{scene\}/g, scene)
++    .trim()
++}
++
++interface SceneRow {
++  id: number
++  name: string
++  prompt: string
++  negative_prompt: string
++  width: number
++  height: number
++}
++
++interface ImageRow {
++  id: number
++  file_path: string
++  favorite: number
++}
++
++/** images 표에서 그대로 옮길 칸 (id·경로·씬은 새로 정한다) */
++function imageColumns(): string[] {
++  return (getDb().prepare('PRAGMA table_info(images)').all() as { name: string }[])
++    .map((c) => c.name)
++    .filter((c) => !['id', 'file_path', 'scene_id'].includes(c))
++}
++
++/** 씬 폴더에 새 파일로만 쓴다 — 씬 이름, 씬 이름_2, _3 ... (있는 파일은 덮어쓰지 않는다) */
++function writeNew(dir: string, stem: string, ext: string, data: Buffer | string): string {
++  mkdirSync(dir, { recursive: true })
++  for (let n = 1; ; n++) {
++    const path = join(dir, n === 1 ? `${stem}${ext}` : `${stem}_${n}${ext}`)
++    if (existsSync(path)) continue
++    if (typeof data === 'string')
++      copyFileSync(data, path, 1) // COPYFILE_EXCL
++    else writeFileSync(path, data, { flag: 'wx' })
++    return path
++  }
++}
++
++/** 그림 행 하나를 파일째 다른 씬으로 복사한다. 파일이 없으면 null */
++function copyImage(
++  image: ImageRow,
++  scene: { id: number; name: string; preset: string },
++  columns: string[]
++): { id: number; filePath: string } | null {
++  if (isMemoryPath(image.file_path) || !existsSync(image.file_path)) return null
++  const ext = extname(image.file_path) || '.png'
++  const dir = sceneDir(scene.preset, scene.name, scene.id)
++  const filePath = writeNew(dir, safe(scene.name) || `씬-${scene.id}`, ext, image.file_path)
++  const list = columns.join(', ')
++  const row = getDb()
++    .prepare(
++      `INSERT INTO images (file_path, scene_id, ${list})
++       SELECT ?, ?, ${list} FROM images WHERE id = ? RETURNING id`
++    )
++    .get(filePath, scene.id, image.id) as { id: number }
++  return { id: Number(row.id), filePath }
++}
++
++function parseItems(raw: unknown): { preset: string; scenes: string[] }[] {
++  if (!Array.isArray(raw)) return []
++  return raw
++    .filter((i): i is Body => !!i && typeof i === 'object' && !Array.isArray(i))
++    .map((i) => ({
++      preset: typeof i.preset === 'string' ? i.preset.trim() : '',
++      scenes: (Array.isArray(i.scenes) ? i.scenes : [])
++        .filter((n): n is string | number => typeof n === 'string' || typeof n === 'number')
++        .map((n) => exact(String(n)))
++        .filter(Boolean)
++    }))
++    .filter((i) => i.preset && i.scenes.length > 0)
++}
++
++export function copyScenes(body: Body, event: WatchRequestEvent): void {
++  const to = typeof body.to === 'string' ? body.to.trim() : ''
++  const items = parseItems(body.items)
++  if (!to) event.errors.push(t('ui.customRequestNoPreset'))
++  if (items.length === 0) event.errors.push(t('ui.customRequestNoScenes'))
++  if (!to || items.length === 0) return
++  const mode = body.images === 'cover' || body.images === 'latest' ? body.images : 'all'
++  const template =
++    typeof body.name === 'string' && body.name.includes('{scene}') ? body.name : DEFAULT_COPY_NAME
++
++  const db = getDb()
++  const presets = listPresets()
++  // 원래 씬부터 다 찾는다 — 하나도 못 찾으면 빈 프리셋을 만들지 않게
++  const missing: string[] = []
++  const picked: { preset: ScenePreset; scene: SceneRow }[] = []
++  const seen = new Set<number>()
++  for (const item of items) {
++    const preset = presetByName(item.preset, presets)
++    if (!preset) {
++      event.errors.push(t('ui.customRequestPresetNotFoundValue', item.preset))
++      missing.push(...item.scenes.map((s) => `${item.preset} ${s}`))
++      continue
++    }
++    const rows = db
++      .prepare(
++        'SELECT id, name, prompt, negative_prompt, width, height FROM gen_scenes WHERE preset_id = ? ORDER BY sort_order, id'
++      )
++      .all(preset.id) as SceneRow[]
++    for (const name of item.scenes) {
++      const found = rows.filter((r) => exact(r.name) === name)
++      if (found.length === 0) {
++        missing.push(`${preset.name} ${name}`)
++        event.errors.push(t('ui.customRequestSceneNotFoundValue', `${preset.name} ${name}`))
++      } else if (found.length > 1)
++        event.errors.push(t('ui.customRequestSceneAmbiguousValue', `${preset.name} ${name}`))
++      else if (!seen.has(found[0].id)) {
++        seen.add(found[0].id)
++        picked.push({ preset, scene: found[0] })
++      }
++    }
++  }
++  let target = presetByName(to, presets)
++  let created = false
++  if (!target && picked.length > 0) {
++    target = { id: createPreset(to), name: to } as ScenePreset
++    created = true
++  }
++  const copied: NonNullable<WatchRequestEvent['copied']>['scenes'] = []
++  const exists: string[] = []
++  let images = 0
++  let missingFiles = 0
++  if (target) {
++    const targetId = target.id
++    const targetName = target.name
++    const taken = new Set(
++      (
++        db.prepare('SELECT name FROM gen_scenes WHERE preset_id = ?').all(targetId) as {
++          name: string
++        }[]
++      ).map((r) => exact(r.name))
++    )
++    const max = db
++      .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM gen_scenes WHERE preset_id = ?')
++      .get(targetId) as { m: number }
++    let order = max.m
++    const columns = imageColumns()
++    // 같은 묶음 안에서 i2i가 다른 씬을 가리키면 그 씬의 새 이름으로 바꾼다
++    const renamed = new Map<string, string>()
++    for (const { preset, scene } of picked)
++      renamed.set(
++        `${preset.id}\u0000${exact(scene.name)}`,
++        copyName(template, preset.name, scene.name)
++      )
++    for (const { preset, scene } of picked) {
++      const name = renamed.get(`${preset.id}\u0000${exact(scene.name)}`) as string
++      if (taken.has(exact(name))) {
++        exists.push(name)
++        continue
++      }
++      taken.add(exact(name))
++      const newId = Number(
++        db
++          .prepare(
++            'INSERT INTO gen_scenes (preset_id, name, prompt, negative_prompt, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)'
++          )
++          .run(
++            targetId,
++            name,
++            scene.prompt,
++            scene.negative_prompt,
++            scene.width,
++            scene.height,
++            ++order
++          ).lastInsertRowid
++      )
++      copySceneExtras(scene.id, newId)
++      if (isSceneNegativeOff(scene.id)) setSceneNegativeOff(newId, true)
++      setSceneOrigin(newId, { preset: preset.name, scene: scene.name, sourceId: scene.id })
++      // i2i 원본이 씬 이름이면 다른 프리셋에서는 다른 씬을 가리키게 된다 — 이름이나 그림 경로로 고친다
++      const i2i = getSceneImg2Img(newId)
++      if (i2i && !isPathSource(i2i.source)) {
++        const inBatch = renamed.get(`${preset.id}\u0000${exact(i2i.source)}`)
++        const cover = inBatch ? null : sceneCoverByName(preset.id, i2i.source)
++        if (inBatch) setSceneImg2Img(newId, { ...i2i, source: inBatch })
++        else if (cover?.file) setSceneImg2Img(newId, { ...i2i, source: cover.file })
++      }
++      const all = db
++        .prepare('SELECT id, file_path, favorite FROM images WHERE scene_id = ? ORDER BY id ASC')
++        .all(scene.id) as ImageRow[]
++      const chosen =
++        mode === 'all'
++          ? all
++          : mode === 'latest'
++            ? all.slice(-1)
++            : [...all].sort((a, b) => b.favorite - a.favorite || b.id - a.id).slice(0, 1)
++      const paths = new Map<string, string>()
++      const pairs: { from: ImageRow; to: { id: number; filePath: string } }[] = []
++      db.transaction(() => {
++        for (const image of chosen) {
++          const copy = copyImage(image, { id: newId, name, preset: targetName }, columns)
++          if (!copy) {
++            missingFiles++
++            continue
++          }
++          paths.set(image.file_path, copy.filePath)
++          pairs.push({ from: image, to: copy })
++        }
++        for (const { from, to: copy } of pairs)
++          copyCensorRecord({ id: from.id, filePath: from.file_path }, copy, paths)
++      })()
++      images += pairs.length
++      copied.push({
++        from: { preset: preset.name, scene: scene.name },
++        to: name,
++        images: pairs.length
++      })
++    }
++  }
++  event.copied = {
++    to: target?.name ?? to,
++    toPresetId: target?.id ?? 0,
++    created,
++    images: mode,
++    scenes: copied,
++    imageCount: images,
++    missing,
++    exists,
++    ...(missingFiles > 0 ? { missingFiles } : {})
++  }
++}
++
++// ── 되돌리기 ─────────────────────────────────────────────
++
++let pushReady: object | null = null
++/** 되돌린 그림 짝 — 복사본 그림 id → 원래 씬에 넣은 그림 id (다시 보내면 고쳐 쓰게) */
++function pushDb(): ReturnType<typeof getDb> {
++  const db = getDb()
++  if (pushReady !== db) {
++    db.exec(
++      `CREATE TABLE IF NOT EXISTS custom_pushed_back (
++         copy_image_id INTEGER PRIMARY KEY,
++         copy_path TEXT NOT NULL,
++         origin_image_id INTEGER NOT NULL,
++         origin_path TEXT NOT NULL
++       )`
++    )
++    pushReady = db
++  }
++  return db
++}
++
++/** 원래 씬 — id가 살아 있고 이름이 같으면 그 씬, 아니면 이름으로 찾는다 */
++function originScene(origin: {
++  preset: string
++  scene: string
++  sourceId: number | null
++}): { id: number; name: string; preset: string } | null {
++  const db = getDb()
++  if (origin.sourceId != null) {
++    const r = db
++      .prepare(
++        'SELECT s.id, s.name, p.name AS preset FROM gen_scenes s JOIN scene_presets p ON p.id = s.preset_id WHERE s.id = ?'
++      )
++      .get(origin.sourceId) as { id: number; name: string; preset: string } | undefined
++    if (r && exact(r.name) === exact(origin.scene) && norm(r.preset) === norm(origin.preset))
++      return r
++  }
++  const preset = presetByName(origin.preset, listPresets())
++  if (!preset) return null
++  const found = (
++    db
++      .prepare('SELECT id, name FROM gen_scenes WHERE preset_id = ? ORDER BY sort_order, id')
++      .all(preset.id) as { id: number; name: string }[]
++  ).filter((r) => exact(r.name) === exact(origin.scene))
++  return found.length === 1 ? { ...found[0], preset: preset.name } : null
++}
++
++export function pushBackToOrigin(body: Body, event: WatchRequestEvent): void {
++  const name = typeof body.preset === 'string' ? body.preset.trim() : ''
++  if (!name) {
++    event.errors.push(t('ui.customRequestNoPreset'))
++    return
++  }
++  const preset = presetByName(name, listPresets())
++  if (!preset) {
++    event.errors.push(t('ui.customRequestPresetNotFoundValue', name))
++    return
++  }
++  const db = pushDb()
++  const rows = db
++    .prepare('SELECT id, name FROM gen_scenes WHERE preset_id = ? ORDER BY sort_order, id')
++    .all(preset.id) as { id: number; name: string }[]
++  const names = (Array.isArray(body.scenes) ? body.scenes : [])
++    .filter((n): n is string | number => typeof n === 'string' || typeof n === 'number')
++    .map((n) => exact(String(n)))
++    .filter(Boolean)
++  // 씬을 안 적으면 원래 자리가 있는 씬 전부
++  const chosen =
++    names.length > 0
++      ? names.flatMap((n) => {
++          const found = rows.filter((r) => exact(r.name) === n)
++          if (found.length === 0) event.errors.push(t('ui.customRequestSceneNotFoundValue', n))
++          else if (found.length > 1) event.errors.push(t('ui.customRequestSceneAmbiguousValue', n))
++          return found.length === 1 ? found : []
++        })
++      : rows.filter((r) => getSceneOrigin(r.id))
++  const setCover = body.setCover !== false
++  const columns = imageColumns()
++  const done: NonNullable<WatchRequestEvent['pushedBack']>['scenes'] = []
++  const noOrigin: string[] = []
++  const lost: string[] = []
++  const noImage: string[] = []
++  const coverOf = db.prepare(
++    'SELECT id, file_path, favorite FROM images WHERE scene_id = ? ORDER BY favorite DESC, id DESC LIMIT 1'
++  )
++  for (const row of chosen) {
++    const origin = getSceneOrigin(row.id)
++    if (!origin) {
++      noOrigin.push(row.name)
++      continue
++    }
++    const target = originScene(origin)
++    if (!target) {
++      lost.push(row.name)
++      event.errors.push(t('ui.customRequestSceneNotFoundValue', `${origin.preset} ${origin.scene}`))
++      continue
++    }
++    const cover = coverOf.get(row.id) as ImageRow | undefined
++    if (!cover || isMemoryPath(cover.file_path) || !existsSync(cover.file_path)) {
++      noImage.push(row.name)
++      continue
++    }
++    // 전에 보낸 그림이면 그 파일만 고쳐 쓴다
++    const prev = db
++      .prepare('SELECT * FROM custom_pushed_back WHERE copy_image_id = ?')
++      .get(cover.id) as
++      { copy_path: string; origin_image_id: number; origin_path: string } | undefined
++    const prevAlive =
++      prev &&
++      prev.copy_path === cover.file_path &&
++      (
++        db
++          .prepare('SELECT file_path, scene_id FROM images WHERE id = ?')
++          .get(prev.origin_image_id) as { file_path: string; scene_id: number | null } | undefined
++      )?.file_path === prev.origin_path &&
++      existsSync(prev.origin_path)
++    let placed: { id: number; filePath: string }
++    let updated = false
++    if (prev && prevAlive) {
++      const bytes = readFileSync(cover.file_path)
++      writeFileSync(prev.origin_path, bytes)
++      db.prepare(
++        'UPDATE images SET thumbnail = (SELECT thumbnail FROM images WHERE id = ?), scene_id = ? WHERE id = ?'
++      ).run(cover.id, target.id, prev.origin_image_id)
++      placed = { id: prev.origin_image_id, filePath: prev.origin_path }
++      updated = true
++    } else {
++      const copy = copyImage(cover, target, columns)
++      if (!copy) {
++        noImage.push(row.name)
++        continue
++      }
++      placed = copy
++    }
++    db.transaction(() => {
++      copyCensorRecord({ id: cover.id, filePath: cover.file_path }, placed)
++      if (setCover) {
++        db.prepare('UPDATE images SET favorite = 0 WHERE scene_id = ? AND id != ?').run(
++          target.id,
++          placed.id
++        )
++        db.prepare('UPDATE images SET favorite = 1 WHERE id = ?').run(placed.id)
++      }
++      db.prepare(
++        `INSERT OR REPLACE INTO custom_pushed_back (copy_image_id, copy_path, origin_image_id, origin_path)
++         VALUES (?, ?, ?, ?)`
++      ).run(cover.id, cover.file_path, placed.id, placed.filePath)
++    })()
++    done.push({
++      scene: row.name,
++      origin: { preset: target.preset, scene: target.name },
++      file: basename(placed.filePath),
++      cover: setCover,
++      updated
++    })
++  }
++  event.pushedBack = { preset: preset.name, scenes: done, noOrigin, lost, noImage }
++}
 diff --git a/src/main/custom/scene-i2i.ts b/src/main/custom/scene-i2i.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..7ebf53d4e6834188f6c2ad3ddf90d471eace2eb9
@@ -4304,10 +4955,10 @@ index 0000000000000000000000000000000000000000..7ebf53d4e6834188f6c2ad3ddf90d471
 +}
 diff --git a/src/main/custom/scene-request.ts b/src/main/custom/scene-request.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63ccacecaca
+index 0000000000000000000000000000000000000000..a35de017d638b0f8e280ecf0bdf1539fc4274feb
 --- /dev/null
 +++ b/src/main/custom/scene-request.ts
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,322 @@
 +import { planSceneRenames, renamePlanOk } from '../../shared/custom-scene-request'
 +import type { ScenePreset, WatchRequestEvent } from '../../shared/types'
 +import { getDb } from '../db'
@@ -4321,6 +4972,8 @@ index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63c
 +  listScenes,
 +  sortPresetScenesByNumber
 +} from '../scenes/repo'
++import { copyScenes, pushBackToOrigin } from './scene-copy'
++import { pinCovers, setPresetKeepCover } from './keep-cover'
 +
 +/**
 + * [custom] 요청 파일로 씬 치우기·번호 바꾸기.
@@ -4333,6 +4986,9 @@ index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63c
 + *   '변경 후 미생성' 표시를 끈다 (화면의 확인과 같다). 씬을 안 적으면 프리셋 전체. 한 번도 안 뽑은 씬은 그대로.
 + * - `{ "action": "setCover", "preset": "이름", "covers": { "90": "90_3", "96": "96_3.webp" } }`
 + *   씬의 대표(맨 앞) 그림을 바꾼다 — 고른 그림만 즐겨찾기로 두고 그 씬의 다른 즐겨찾기는 끈다.
++ * - `{ "action": "keepCover", "preset": "이름", "enabled": true }` 프리셋 기본값 — 다시 뽑아도 대표 유지.
++ *   `enabled` 없이 `scenes`·`range`(없으면 전체)를 주면 그 씬들의 지금 대표를 바로 고정한다.
++ * - copyScenes · pushBackToOrigin — custom/scene-copy 참고.
 + */
 +export const HOLD_PRESET = '삭제대기'
 +
@@ -4377,6 +5033,18 @@ index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63c
 +    setCover(body, event)
 +    return true
 +  }
++  if (body.action === 'keepCover') {
++    keepCover(body, event)
++    return true
++  }
++  if (body.action === 'copyScenes') {
++    copyScenes(body, event)
++    return true
++  }
++  if (body.action === 'pushBackToOrigin') {
++    pushBackToOrigin(body, event)
++    return true
++  }
 +  return false
 +}
 +
@@ -4388,6 +5056,54 @@ index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63c
 +  const lo = m[1] ? Number(m[1]) : 0
 +  const hi = m[2] === undefined ? lo : m[2] ? Number(m[2]) : Infinity
 +  return lo <= hi ? [lo, hi] : [hi, lo]
++}
++
++function keepCover(body: Body, event: WatchRequestEvent): void {
++  const preset = findPreset(body, event.errors)
++  if (!preset) return
++  if (typeof body.enabled === 'boolean') {
++    setPresetKeepCover(preset.id, body.enabled)
++    event.keepCover = { preset: preset.name, enabled: body.enabled }
++    return
++  }
++  const missing: string[] = []
++  const chosen = chooseScenes(preset.id, body, event, missing)
++  for (const name of missing) event.errors.push(t('ui.customRequestSceneNotFoundValue', name))
++  if (!chosen) return
++  const pinned = new Set(pinCovers(chosen.map((s) => s.id)))
++  event.keepCover = {
++    preset: preset.name,
++    pinned: chosen.filter((s) => pinned.has(s.id)).map((s) => s.name)
++  }
++}
++
++/** scenes 목록이나 range로 고른 씬 (둘 다 없으면 전체). range가 틀리면 null */
++function chooseScenes(
++  presetId: number,
++  body: Body,
++  event: WatchRequestEvent,
++  missing: string[] = []
++): ReturnType<typeof listScenes> | null {
++  const all = listScenes(presetId)
++  if (Array.isArray(body.scenes) && body.scenes.length > 0) {
++    const names = body.scenes
++      .filter((n): n is string | number => typeof n === 'string' || typeof n === 'number')
++      .map((n) => exact(String(n)))
++    for (const name of names) if (!all.some((s) => exact(s.name) === name)) missing.push(name)
++    return all.filter((s) => names.includes(exact(s.name)))
++  }
++  if (body.range !== undefined) {
++    const range = parseRange(body.range)
++    if (!range) {
++      event.errors.push(t('ui.customContactSheetBadRangeValue', String(body.range)))
++      return null
++    }
++    return all.filter((s) => {
++      const key = sceneNumberKey(s.name)
++      return !!key && key[0] >= range[0] && key[0] <= range[1]
++    })
++  }
++  return all
 +}
 +
 +function clearChanged(body: Body, event: WatchRequestEvent): void {
@@ -4567,10 +5283,10 @@ index 0000000000000000000000000000000000000000..d9bec3df37f0ba9377182f004488d63c
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae441f3cd9
+index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de023a771f
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,470 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
 +import { WATCH_AUTOGEN_KEY } from '../../shared/custom-watch'
@@ -4674,7 +5390,8 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +/** 받을 그림 목록 — 프리셋의 씬 순서대로, 이름이 겹치면 (2)·(3) (Windows는 대소문자를 가리지 않는다) */
 +function topSetFiles(
 +  presetId: number,
-+  format: TopSetFormat
++  format: TopSetFormat,
++  byOrigin = false
 +): { files: TopSetFile[]; noImage: number; noImageScenes: string[] } {
 +  const used = new Set<string>()
 +  const files: TopSetFile[] = []
@@ -4692,7 +5409,11 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +    // PNG도, 크게 저장된(무손실) WebP도 줄인다
 +    const convert = format === 'webp' && (sourceExt === '.png' || sourceExt === '.webp')
 +    const ext = convert ? '.webp' : sourceExt
-+    const base = safeFileName(scene.name, `scene-${scene.id}`)
++    // [custom] 원래 자리 기준 — 복사본 씬은 `<원래 프리셋>/<원래 씬>`으로 (아니면 그대로 씬 이름)
++    const base =
++      byOrigin && scene.origin
++        ? `${safeFileName(scene.origin.preset, 'preset')}/${safeFileName(scene.origin.scene, `scene-${scene.id}`)}`
++        : safeFileName(scene.name, `scene-${scene.id}`)
 +    let name = `${base}${ext}`
 +    let stem = base
 +    for (let n = 2; used.has(name.toLowerCase()); n++) {
@@ -4723,6 +5444,8 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +  trash?: (path: string) => Promise<void>
 +  /** 받는 형식 — 없으면 저장된 설정 */
 +  format?: TopSetFormat
++  /** [custom] 복사본 씬을 `<원래 프리셋>/<원래 씬>`으로 나눠 받는다 */
++  byOrigin?: boolean
 +}
 +
 +async function trashItem(path: string): Promise<void> {
@@ -4734,11 +5457,11 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +export async function exportTopSet(
 +  presetId: number,
 +  dest: string,
-+  { trash = trashItem, format = getTopSetFormat() }: TopSetDeps = {}
++  { trash = trashItem, format = getTopSetFormat(), byOrigin = false }: TopSetDeps = {}
 +): Promise<TopSetResult> {
 +  const presetName = getPresetName(presetId)
 +  if (presetName == null) throw new Error(t('ui.customTopSetPresetMissing'))
-+  const { files, noImage, noImageScenes } = topSetFiles(presetId, format)
++  const { files, noImage, noImageScenes } = topSetFiles(presetId, format, byOrigin)
 +  mkdirSync(dest, { recursive: true })
 +  const result: TopSetResult = {
 +    presetId,
@@ -4759,6 +5482,7 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +  for (const file of files) {
 +    const target = join(dest, file.name)
 +    try {
++      if (byOrigin) mkdirSync(dirname(target), { recursive: true })
 +      let memory = isMemoryPath(file.source) ? getMemoryImage(file.source) : null
 +      if (isMemoryPath(file.source) && !memory) throw new Error('expired')
 +      // 줄여서 받기 — 같은 그림은 늘 같은 바이트가 나와, 아래의 '똑같으면 건너뛰기'가 그대로 통한다
@@ -4819,6 +5543,8 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +  subfolders: boolean | null
 +  /** 이 요청만 이 형식으로 (없으면 저장된 설정) */
 +  format: TopSetFormat | null
++  /** [custom] 원래 자리 기준으로 나눠 받기 */
++  byOrigin: boolean
 +}
 +
 +/** 요청 파일을 JSON 객체로 읽는다 — 읽을 수 없으면 알림 문구 */
@@ -4866,7 +5592,8 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +    presets: [...new Set(names)],
 +    to: typeof body.to === 'string' && body.to.trim() ? body.to.trim() : null,
 +    subfolders: typeof body.subfolders === 'boolean' ? body.subfolders : null,
-+    format: body.format === 'webp' || body.format === 'original' ? body.format : null
++    format: body.format === 'webp' || body.format === 'original' ? body.format : null,
++    byOrigin: body.byOrigin === true
 +  }
 +}
 +
@@ -4996,11 +5723,11 @@ index 0000000000000000000000000000000000000000..33edfdfe49fdb56a9b5497b7173fc4ae
 +          : base
 +      try {
 +        event.exports.push(
-+          await exportTopSet(
-+            preset.id,
-+            dest,
-+            request.format ? { ...deps, format: request.format } : deps
-+          )
++          await exportTopSet(preset.id, dest, {
++            ...deps,
++            ...(request.format ? { format: request.format } : {}),
++            ...(request.byOrigin ? { byOrigin: true } : {})
++          })
 +        )
 +      } catch (e) {
 +        event.errors.push(`${preset.name}: ${e instanceof Error ? e.message : String(e)}`)
@@ -5464,23 +6191,24 @@ index 80c405dfd3ac1ab2e960e47fac7a1bd2cb4a1647..ce2cca38fdbcfb7215f694d1e485bfd8
    }
  }
 diff --git a/src/main/index.ts b/src/main/index.ts
-index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3a660eae4 100644
+index 7e02c46492ba14bc70eed22d1170156fbef9ba83..c4a350090a1dda02f17e573e9a31b55cef5e3adc 100644
 --- a/src/main/index.ts
 +++ b/src/main/index.ts
-@@ -38,7 +38,11 @@ import { localPromptMetadata } from './nai/payload'
+@@ -38,7 +38,12 @@ import { localPromptMetadata } from './nai/payload'
  import { prepareCharRefs, prepareVibes } from './refs/prepare'
  import { referencesSentFor } from '../shared/precise-reference'
  import { GenerationQueue } from './queue/generation-queue'
 -import { getPresetName, getScene } from './scenes/repo'
 +import { laneSelection, parallelLanes, parallelTarget, refreshLaneBalance } from './custom/parallel'
 +import { sceneCharacterRefs, withSceneCharacters, withSceneImg2Img } from './custom/scene-i2i'
++import { keepCoverBeforeSave } from './custom/keep-cover'
 +import { guardClaudeChatGuest } from './custom/claude-chat'
 +import { withFragmentNegatives } from './custom/fragment-negatives'
 +import { getPresetName, getScene, isSceneReferencesOff, isSceneTransparent } from './scenes/repo'
  
  // 앱 이름 (dev 메뉴바·dock에서 'Electron' 대신 표시). 패키징 앱은 productName 사용
  app.setName('NAIS3')
-@@ -105,6 +109,7 @@ function createWindow(): void {
+@@ -105,6 +110,7 @@ function createWindow(): void {
      webPreferences.contextIsolation = true
    })
    mainWindow.webContents.on('did-attach-webview', (_event, webContents) => {
@@ -5488,7 +6216,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
      webContents.setWindowOpenHandler(({ url }) => {
        // 같은 뷰에서 열 수 있는 링크는 그대로, window.open류는 현재 뷰에서 로드
        if (url.startsWith('http')) void webContents.loadURL(url)
-@@ -195,12 +200,23 @@ const startup = app.whenReady().then(async () => {
+@@ -195,12 +201,23 @@ const startup = app.whenReady().then(async () => {
    }
  
    // 생성 파이프라인: 큐 → 조각/와일드카드 치환 → 바이브/캐릭레퍼 준비 → 스트리밍 생성 → 저장
@@ -5515,7 +6243,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
      commitNaiAccountSelection(selection)
      const token = selection.account.token
      if (selection.rotated) {
-@@ -221,7 +237,11 @@ const startup = app.whenReady().then(async () => {
+@@ -221,7 +238,11 @@ const startup = app.whenReady().then(async () => {
      // 배치 항목마다 여기서 치환 — 매 장 다른 와일드카드 결과가 나온다.
      // 주석 제거가 반드시 먼저 — 주석 줄이 조각을 소모하거나(순차 카운터),
      // 와일드카드 처리의 재조립이 개행을 지워 주석 범위가 전체로 번지는 것 방지 (NAIS2와 동일 순서)
@@ -5528,7 +6256,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
  
      // 바이브/캐릭레퍼 준비 — 요청이 id를 지정하면(출연 예약) 그것으로, 아니면 DB enabled 항목
      // (바이브는 필요 시 인코딩 — 2 Anlas, 캐시됨)
-@@ -237,9 +257,15 @@ const startup = app.whenReady().then(async () => {
+@@ -237,9 +258,15 @@ const startup = app.whenReady().then(async () => {
        hasMask && !request.model.includes('inpainting')
          ? inpaintingModelFor(request.model)
          : request.model
@@ -5547,7 +6275,16 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
  
      let source = request.source
      // i2i/인페인트: 소스 해상도를 유효 NAI 해상도(64 배수·픽셀 상한)로 스냅하고 이미지를 맞춰 리사이즈.
-@@ -342,12 +368,15 @@ const startup = app.whenReady().then(async () => {
+@@ -314,6 +341,8 @@ const startup = app.whenReady().then(async () => {
+     // 히스토리에는 썸네일 행으로 남는다 (NAIS2 방식). 씬 생성은 항상 씬 폴더에 저장.
+     // A scene job whose scene was deleted still keeps its paid original on disk.
+     const ephemeral = !sceneJob && getSetting('auto_save') === '0'
++    // [custom] 다시 뽑아도 대표 유지 — 프리셋 기본값이 켜져 있으면 새 그림이 대표를 빼앗지 않게
++    if (scene) keepCoverBeforeSave(scene)
+     const saved = ephemeral
+       ? await saveEphemeralImage({
+           png,
+@@ -342,12 +371,15 @@ const startup = app.whenReady().then(async () => {
        broadcast('scenes:changed', { sceneId: saved.sceneId, filePath: saved.filePath })
  
      // 생성 후 잔액 갱신 (실사용량 추적의 진실 공급원) — 실패해도 생성 흐름엔 영향 없음
@@ -5569,7 +6306,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
  
      return saved.filePath
    })
-@@ -356,6 +385,7 @@ const startup = app.whenReady().then(async () => {
+@@ -356,6 +388,7 @@ const startup = app.whenReady().then(async () => {
    const savedDelay = Number(getSetting('gen_delay_ms'))
    const savedDelayMinus = Number(getSetting('gen_delay_minus_ms'))
    const savedDelayPlus = Number(getSetting('gen_delay_plus_ms'))
@@ -5578,7 +6315,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..42dcb9da53185e852130d4464e47cfc3
      enabled: getSetting('gen_delay_random_enabled') === '1',
      minusMs: Number.isFinite(savedDelayMinus) ? savedDelayMinus : 0,
 diff --git a/src/main/ipc.ts b/src/main/ipc.ts
-index a4f58395a2cae0e254fedaed86ad518faf584339..0ab4710d568bbbf9f2a67aabe38b8c4e5d7107ad 100644
+index a4f58395a2cae0e254fedaed86ad518faf584339..0534ad5606beec27a2456129ce2c2fc10f0fa104 100644
 --- a/src/main/ipc.ts
 +++ b/src/main/ipc.ts
 @@ -107,6 +107,13 @@ import {
@@ -5906,7 +6643,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..0ab4710d568bbbf9f2a67aabe38b8c4e
      else copyFileSync(filePath, result.filePath)
      return { saved: true }
    })
-@@ -1125,6 +1359,28 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -1125,6 +1359,29 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    })
  
    bindSceneReservationRecovery(ctx.queue, () => broadcast('scenes:reservationsChanged', {}))
@@ -5932,7 +6669,8 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..0ab4710d568bbbf9f2a67aabe38b8c4e
 +    generate: (file, presetId, sceneIds) =>
 +      broadcast('custom:mcpGenerate', { file, presetId, sceneIds }),
 +    // 화면만 새로 읽게 — 생성은 MCP가 따로 맡긴다 (자동 생성 스위치로 두 번 뽑지 않게)
-+    imported: (event) => broadcast('custom:watchImported', { ...event, file: 'MCP', sceneIds: [] })
++    imported: (event) => broadcast('custom:watchImported', { ...event, file: 'MCP', sceneIds: [] }),
++    requestDone: (event) => broadcast('custom:watchRequestDone', event)
 +  })
  }
 diff --git a/src/main/nai/anlas-guard.ts b/src/main/nai/anlas-guard.ts
@@ -6438,10 +7176,10 @@ index 4fc844cd20ffe349d381fd5697d66e899c8bb9de..a6efdaa8fbb2e4a85eccc12dbe8584e5
    model: string,
    ids?: number[]
 diff --git a/src/main/scenes/import-formats.ts b/src/main/scenes/import-formats.ts
-index 685712934883de4fc80ec31f65be1587d4b8be3e..54dce8940ff329ff837b2d76d1a5b721825d7b54 100644
+index 685712934883de4fc80ec31f65be1587d4b8be3e..284777e0146160a24f39210e0e91e0dc8f5fc729 100644
 --- a/src/main/scenes/import-formats.ts
 +++ b/src/main/scenes/import-formats.ts
-@@ -1,10 +1,33 @@
+@@ -1,10 +1,44 @@
 +import type {
 +  CharRefType,
 +  SceneCharacter,
@@ -6473,10 +7211,21 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..54dce8940ff329ff837b2d76d1a5b721
 +  img2img?: SceneImg2Img | null
 +  /** [custom] 씬별 캐릭터 프롬프트 — 배열이면 그 인물들([]면 끄기), null이면 끄기 (칸이 없으면 그대로) */
 +  characters?: SceneCharacter[]
++  /**
++   * [custom] 보낸 칸만 바꾸기 — 같은 이름 씬이 있으면 빠진 칸(prompt·negativePrompt·width·height)은 지금 값 그대로.
++   * 씬 JSON 맨 위 `"mode": "patch"`면 모든 줄이 이렇다.
++   */
++  patch?: boolean
++  /** [custom] 지금 프롬프트 끝에 덧붙일 태그 (이미 있는 태그는 건너뜀). 있으면 patch로 친다 */
++  promptAppend?: string
++  /** [custom] 지금 네거티브 끝에 덧붙일 태그 (이미 있는 태그는 건너뜀). 있으면 patch로 친다 */
++  negativeAppend?: string
++  /** [custom] 다시 뽑아도 지금 대표 그림을 대표로 둔다 */
++  keepCover?: boolean
  }
  
  type Obj = Record<string, unknown>
-@@ -14,6 +37,99 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
+@@ -14,6 +48,99 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
  const num = (v: unknown): number | undefined =>
    typeof v === 'number' && Number.isFinite(v) ? v : undefined
  
@@ -6576,8 +7325,12 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..54dce8940ff329ff837b2d76d1a5b721
  /**
   * 씬 JSON을 해석한다 — NAIS2 `importPreset`이 받던 형식을 모두 받는다.
   * - NAIS3/NAIS2 내보내기: `{ scenes: [{ name, prompt | scenePrompt, ... }] }`
-@@ -43,10 +159,19 @@ export function parseSceneImport(raw: string): ImportedScene[] | null {
+@@ -41,12 +168,27 @@ export function parseSceneImport(raw: string): ImportedScene[] | null {
+   if (!isObj(data)) return null
+ 
    if (Array.isArray(data.scenes)) {
++    const patchAll = data.mode === 'patch' // [custom]
++    const keepAll = data.keepCover === true // [custom]
      return data.scenes.filter(isObj).map((s) => ({
        name: str(s.name),
 -      prompt: str(s.prompt) ?? str(s.scenePrompt) ?? '', // NAIS2 파일은 scenePrompt
@@ -6594,30 +7347,36 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..54dce8940ff329ff837b2d76d1a5b721
 +      ...(parseImg2Img(s.img2img) !== undefined ? { img2img: parseImg2Img(s.img2img) } : {}), // [custom]
 +      ...(parseCharacters(s.characters) !== undefined
 +        ? { characters: parseCharacters(s.characters) }
-+        : {}) // [custom]
++        : {}), // [custom]
++      ...((s.patch ?? patchAll) === true ? { patch: true } : {}), // [custom]
++      ...(str(s.promptAppend)?.trim() ? { promptAppend: str(s.promptAppend) } : {}), // [custom]
++      ...(str(s.negativeAppend)?.trim() ? { negativeAppend: str(s.negativeAppend) } : {}), // [custom]
++      ...((s.keepCover ?? keepAll) === true ? { keepCover: true } : {}) // [custom]
      }))
    }
  
 diff --git a/src/main/scenes/repo.ts b/src/main/scenes/repo.ts
-index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e536829421 100644
+index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..94bea0b404947265c5445f90512c4de1c32c42be 100644
 --- a/src/main/scenes/repo.ts
 +++ b/src/main/scenes/repo.ts
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,6 @@
 +import { placeScenesByNumber, sortScenesByNumber } from '../../shared/custom-scene-order'
 +import { setSceneNegativeOff } from '../custom/fragment-negatives'
++import { pinCovers } from '../custom/keep-cover'
  import { BrowserWindow } from 'electron'
  import { showOpenDialog, showSaveDialog } from '../dialogs'
  import { readFileSync, unlinkSync, writeFileSync } from 'fs'
-@@ -10,6 +12,8 @@ import type {
+@@ -10,6 +13,9 @@ import type {
    QueueItem,
    Scene,
    SceneImage,
 +  SceneCharacter,
 +  SceneImg2Img,
++  SceneOrigin,
    ScenePreset,
    SceneReservation
  } from '../../shared/types'
-@@ -17,7 +21,7 @@ import { getDb } from '../db'
+@@ -17,7 +23,7 @@ import { getDb } from '../db'
  import { dropMemoryImage, isMemoryPath, libraryRoot, storedThumbnailUrl } from '../images/storage'
  import { t } from '../i18n'
  import { sceneEvents } from './events'
@@ -6626,7 +7385,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
  
  interface Row {
    id: number
-@@ -29,6 +33,12 @@ interface Row {
+@@ -29,6 +35,13 @@ interface Row {
    height: number
    reserve_count: number
    reserve_json?: string | null
@@ -6636,10 +7395,11 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +  refs_off?: number | null
 +  i2i?: string | null
 +  chars?: string | null
++  origin?: string | null
  }
  
  /** 출연별 예약 내역 파싱 (키 '' = 사이드바) */
-@@ -84,10 +94,335 @@ function toScene(
+@@ -84,10 +97,401 @@ function toScene(
      thumbnailUrl: storedThumbnailUrl('image', r.thumb_id, r.thumb_created_at, r.thumb_size),
      thumbnailPath: r.thumb_path ?? '',
      imageCount: r.image_count,
@@ -6650,7 +7410,8 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +    ...(r.transparent ? { transparent: true } : {}), // [custom] 씬별 투명 배경
 +    ...(r.refs_off ? { referencesOff: true } : {}), // [custom] 씬별 레퍼런스 끄기
 +    ...(r.i2i ? { img2img: i2iOf(JSON.parse(r.i2i)) } : {}), // [custom] 씬별 i2i
-+    ...(r.chars ? { characters: JSON.parse(r.chars) as SceneCharacter[] } : {}) // [custom] 씬별 인물
++    ...(r.chars ? { characters: JSON.parse(r.chars) as SceneCharacter[] } : {}), // [custom] 씬별 인물
++    ...(r.origin ? { origin: JSON.parse(r.origin) as SceneOrigin } : {}) // [custom] 복사본의 원래 자리
    }
  }
  
@@ -6695,6 +7456,15 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +    // 씬별 캐릭터 프롬프트 — 줄이 있으면 그 씬은 이 인물들로 보낸다 (JSON 배열)
 +    db.exec(
 +      'CREATE TABLE IF NOT EXISTS custom_scene_chars (scene_id INTEGER PRIMARY KEY, chars TEXT NOT NULL)'
++    )
++    // 복사본 씬의 원래 자리 — copyScenes가 남긴다 (preset·scene = 복사할 때의 이름, source_id = 원래 씬 id)
++    db.exec(
++      `CREATE TABLE IF NOT EXISTS custom_scene_origin (
++         scene_id INTEGER PRIMARY KEY,
++         preset TEXT NOT NULL,
++         scene TEXT NOT NULL,
++         source_id INTEGER
++       )`
 +    )
 +    // 인페인트 마스크 칸이 없던 때 만든 표에 더한다
 +    const i2iCols = db.prepare('PRAGMA table_info(custom_scene_i2i)').all() as { name: string }[]
@@ -6811,6 +7581,10 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +}
 +
 +/** [custom] 씬별 캐릭터 프롬프트를 JSON 한 칸으로 읽는 SQL */
++function originSql(table: string): string {
++  return `(SELECT json_object('preset', preset, 'scene', scene) FROM custom_scene_origin WHERE scene_id = ${table}.id)`
++}
++
 +function charsSql(table: string): string {
 +  return `(SELECT chars FROM custom_scene_chars WHERE scene_id = ${table}.id)`
 +}
@@ -6836,6 +7610,57 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +    .prepare('SELECT source, strength, noise, mask FROM custom_scene_i2i WHERE scene_id = ?')
 +    .get(id) as { source: string; strength: number; noise: number; mask: string | null } | undefined
 +  return r ? i2iOf(r) : null
++}
++
++/** [custom] 복사본 씬에 원래 자리를 남긴다 */
++export function setSceneOrigin(
++  id: number,
++  origin: { preset: string; scene: string; sourceId: number | null }
++): void {
++  marksDb()
++    .prepare(
++      `INSERT INTO custom_scene_origin (scene_id, preset, scene, source_id) VALUES (?, ?, ?, ?)
++       ON CONFLICT(scene_id) DO UPDATE SET preset = excluded.preset, scene = excluded.scene, source_id = excluded.source_id`
++    )
++    .run(id, origin.preset, origin.scene, origin.sourceId)
++}
++
++/** [custom] 복사본 씬의 원래 자리 (복사본이 아니면 null) */
++export function getSceneOrigin(
++  id: number
++): { preset: string; scene: string; sourceId: number | null } | null {
++  const r = marksDb()
++    .prepare('SELECT preset, scene, source_id FROM custom_scene_origin WHERE scene_id = ?')
++    .get(id) as { preset: string; scene: string; source_id: number | null } | undefined
++  return r ? { preset: r.preset, scene: r.scene, sourceId: r.source_id } : null
++}
++
++/**
++ * [custom] 씬의 딸린 칸(메모·투명·레퍼런스 끔·i2i·인물·미생성 표시)을 다른 씬으로 옮겨 적는다 — 씬 복사용.
++ * 미생성 표시는 시각까지 그대로 옮긴다 (그림의 만든 시각도 그대로 옮기므로 미생성 여부가 같다).
++ */
++export function copySceneExtras(fromId: number, toId: number): void {
++  const db = marksDb()
++  db.transaction(() => {
++    for (const table of [
++      'custom_scene_memos',
++      'custom_scene_transparent',
++      'custom_scene_refs_off',
++      'custom_scene_i2i',
++      'custom_scene_chars',
++      'custom_scene_marks'
++    ]) {
++      const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
++        .map((c) => c.name)
++        .filter((c) => c !== 'scene_id')
++      const list = cols.join(', ')
++      db.prepare(`DELETE FROM ${table} WHERE scene_id = ?`).run(toId)
++      db.prepare(
++        `INSERT INTO ${table} (scene_id${list ? `, ${list}` : ''})
++         SELECT ?${list ? `, ${list}` : ''} FROM ${table} WHERE scene_id = ?`
++      ).run(toId, fromId)
++    }
++  })()
 +}
 +
 +/** [custom] 씬별 캐릭터 프롬프트 (없으면 빈 배열) */
@@ -6954,6 +7779,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +  db.prepare(`DELETE FROM custom_scene_i2i WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_chars WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_marks WHERE scene_id IN (${list})`).run(...ids)
++  db.prepare(`DELETE FROM custom_scene_origin WHERE scene_id IN (${list})`).run(...ids)
 +})
 +
 +/** '변경 후 미생성' 표시를 수동으로 끈다. 다음 내용 변경 때 다시 켜진다. */
@@ -6976,7 +7802,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
  // ── 프리셋 ──────────────────────────────────────────────
  export function listPresets(): ScenePreset[] {
    const rows = getDb()
-@@ -159,10 +494,16 @@ export function listScenes(presetId: number): Scene[] {
+@@ -159,10 +563,17 @@ export function listScenes(presetId: number): Scene[] {
    // 카드 썸네일: 즐겨찾기가 있으면 최상단(최신) 즐겨찾기, 없으면 최신 이미지 (NAIS2 방식)
    // The cover row is looked up once and joined. Because favorites sort first, the cover
    // is a favorite exactly when the scene has one, so it also answers has_favorite.
@@ -6991,10 +7817,11 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +              (SELECT 1 FROM custom_scene_refs_off WHERE scene_id = s.id) AS refs_off,
 +              ${i2iSql('s')} AS i2i,
 +              ${charsSql('s')} AS chars,
++              ${originSql('s')} AS origin,
                cover.id AS thumb_id,
                cover.created_at AS thumb_created_at,
                length(cover.thumbnail) AS thumb_size,
-@@ -202,10 +543,16 @@ export function getPresetName(id: number): string | null {
+@@ -202,10 +613,17 @@ export function getPresetName(id: number): string | null {
  }
  
  export function getScene(id: number): Scene | null {
@@ -7009,11 +7836,12 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +              (SELECT 1 FROM custom_scene_transparent WHERE scene_id = gen_scenes.id) AS transparent,
 +              (SELECT 1 FROM custom_scene_refs_off WHERE scene_id = gen_scenes.id) AS refs_off,
 +              ${i2iSql('gen_scenes')} AS i2i,
-+              ${charsSql('gen_scenes')} AS chars
++              ${charsSql('gen_scenes')} AS chars,
++              ${originSql('gen_scenes')} AS origin
         FROM gen_scenes WHERE id = ?`
      )
      .get(id, id) as (Row & { image_count: number }) | undefined
-@@ -273,6 +620,22 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
+@@ -273,6 +691,22 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
      values.push(patch[key])
    }
    if (sets.length === 0) return
@@ -7036,7 +7864,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
    sets.push(`updated_at = datetime('now')`)
    getDb()
      .prepare(`UPDATE gen_scenes SET ${sets.join(', ')} WHERE id = ?`)
-@@ -281,6 +644,7 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
+@@ -281,6 +715,7 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
  
  export function deleteScene(id: number): void {
    getDb().prepare('DELETE FROM gen_scenes WHERE id = ?').run(id)
@@ -7044,7 +7872,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
    sceneEvents.emit('deleted', [id])
  }
  
-@@ -585,9 +949,15 @@ export function deleteImage(id: number, deleteFile: boolean): void {
+@@ -585,9 +1020,15 @@ export function deleteImage(id: number, deleteFile: boolean): void {
  
  // ── JSON / ZIP ──────────────────────────────────────────
  export async function exportScenesJson(presetId: number): Promise<boolean> {
@@ -7062,7 +7890,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
      )
      .all(presetId) as Row[]
    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-@@ -602,9 +972,20 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
+@@ -602,9 +1043,20 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
      prompt: s.prompt,
      negativePrompt: s.negative_prompt,
      width: s.width,
@@ -7085,7 +7913,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
    return true
  }
  
-@@ -620,6 +1001,79 @@ export async function importScenesJson(
+@@ -620,6 +1072,101 @@ export async function importScenesJson(
    if (result.canceled || result.filePaths.length === 0) return { count: 0, canceled: true }
    const scenes = parseSceneImport(readFileSync(result.filePaths[0], 'utf-8'))
    if (!scenes) return { count: 0, unrecognized: true }
@@ -7096,6 +7924,26 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +    ...(outcome.memos > 0 ? { memos: outcome.memos } : {}),
 +    ...(outcome.skipped > 0 ? { skipped: outcome.skipped } : {})
 +  }
++}
++
++/**
++ * [custom] 태그 덧붙이기 — 쉼표로 나눈 태그 중 이미 있는 것(앞뒤 공백·대소문자 무시)은 건너뛴다.
++ * extra가 없거나 비면 base 그대로.
++ */
++export function appendTags(base: string, extra: string | undefined): string {
++  if (!extra || !extra.trim()) return base
++  const key = (tag: string): string => tag.normalize('NFC').trim().toLowerCase()
++  const have = new Set(base.split(',').map(key).filter(Boolean))
++  const add: string[] = []
++  for (const tag of extra.split(',')) {
++    const k = key(tag)
++    if (!k || have.has(k)) continue
++    have.add(k)
++    add.push(tag.trim())
++  }
++  if (add.length === 0) return base
++  const head = base.replace(/[\s,]+$/, '')
++  return head ? `${head}, ${add.join(', ')}` : add.join(', ')
 +}
 +
 +/** [custom] 불러온 씬을 프리셋에 반영한 결과 (감시 폴더 알림용) */
@@ -7112,6 +7960,8 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +  skipped: number
 +  /** [custom] `markChanged: false`로 표시 없이 바꾼 있던 씬 수 (다시 뽑지도 않는다) */
 +  unmarked?: number
++  /** [custom] `keepCover`로 대표를 고정한 씬 수 */
++  keptCovers?: number
 +}
 +
 +/**
@@ -7165,7 +8015,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
    const db = getDb()
    const max = db
      .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM gen_scenes WHERE preset_id = ?')
-@@ -628,20 +1082,103 @@ export async function importScenesJson(
+@@ -628,20 +1175,137 @@ export async function importScenesJson(
    const stmt = db.prepare(
      'INSERT INTO gen_scenes (preset_id, name, prompt, negative_prompt, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)'
    )
@@ -7178,8 +8028,35 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
 +    "UPDATE gen_scenes SET prompt = ?, negative_prompt = ?, width = ?, height = ?, updated_at = datetime('now') WHERE id = ?"
 +  )
    db.transaction(() => {
-     for (const s of scenes) {
+-    for (const s of scenes) {
 -      stmt.run(
++    for (let s of scenes) {
++      // [custom] 보낸 칸만 바꾸기 — 같은 이름 씬이 있으면 빠진 칸은 지금 값을 쓴다
++      const patching =
++        s.patch === true || s.promptAppend !== undefined || s.negativeAppend !== undefined
++      if (patching) {
++        const cur = s.name
++          ? (findByName.get(presetId, s.name) as
++              | { prompt: string; negative_prompt: string; width: number; height: number }
++              | undefined)
++          : undefined
++        if (cur) {
++          s = {
++            ...s,
++            prompt: appendTags(s.prompt ?? cur.prompt, s.promptAppend),
++            negativePrompt: appendTags(s.negativePrompt ?? cur.negative_prompt, s.negativeAppend),
++            width: s.width ?? cur.width,
++            height: s.height ?? cur.height
++          }
++        } else if (s.prompt !== undefined) {
++          // 없는 씬은 보통처럼 새로 만든다 (붙일 칸은 뒤에 붙여서)
++          s = {
++            ...s,
++            prompt: appendTags(s.prompt, s.promptAppend),
++            negativePrompt: appendTags(s.negativePrompt ?? '', s.negativeAppend)
++          }
++        }
++      }
 +      // [custom] prompt 칸이 없는 줄 — 같은 이름 씬의 내용은 그대로 두고 메모만 바꾼다.
 +      // 다른 내용 칸(negativePrompt·width·height)도 보지 않고, 같은 이름 씬이 없으면 만들지 않는다.
 +      if (s.prompt === undefined) {
@@ -7259,6 +8136,14 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..7d9555c191454076ba30593213fae7e5
      }
    })()
 -  return { count: scenes.length }
++  // [custom] 다시 뽑아도 대표 유지 — 뽑기 전에 지금 대표를 고정한다 (그림이 없는 새 씬은 해당 없음)
++  const keepNames = scenes.filter((s) => s.keepCover && s.name).map((s) => s.name as string)
++  if (keepNames.length > 0) {
++    const ids = keepNames
++      .map((name) => (findByName.get(presetId, name) as { id: number } | undefined)?.id)
++      .filter((id): id is number => id !== undefined)
++    outcome.keptCovers = pinCovers(ids).length
++  }
 +  // [custom] 새 씬을 번호 자리에 — 있던 씬의 순서는 그대로 둔다
 +  if (placeByNumber && addedIds.length > 0)
 +    reorderScenes(placeScenesByNumber(sceneOrder(presetId), addedIds))
@@ -17871,7 +18756,7 @@ index a11772090d56079683f9d52c1d7b385d5f56b7f9..d650850cf285bbd46c6bdc4e3a8d6266
    onboardingFinished: false,
    finishOnboarding: () => {
 diff --git a/src/renderer/src/stores/scenes-store.ts b/src/renderer/src/stores/scenes-store.ts
-index 7edbfbb0004cf4774d2461aa35cb9570102797aa..96923ef71bb28ad07904d4b5d294f897bb479c07 100644
+index 7edbfbb0004cf4774d2461aa35cb9570102797aa..41bbccfba473b5e4a49ca48e9efc3a2734f7fab0 100644
 --- a/src/renderer/src/stores/scenes-store.ts
 +++ b/src/renderer/src/stores/scenes-store.ts
 @@ -1,13 +1,41 @@
@@ -18316,7 +19201,7 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..96923ef71bb28ad07904d4b5d294f897
  /**
   * 씬 생성 완료 이벤트 바인딩 (목록 썸네일/개수 + 열린 상세 이미지 갱신).
   * 대량 배치 시 이벤트가 쏟아지므로 디바운스로 DB 부하·리렌더를 줄인다.
-@@ -627,9 +942,119 @@ export function bindSceneEvents(): () => void {
+@@ -627,9 +942,147 @@ export function bindSceneEvents(): () => void {
      // Reservation-only changes must not increment image counts or replace thumbnails.
      void useScenesStore.getState().load()
    })
@@ -18388,8 +19273,36 @@ index 7edbfbb0004cf4774d2461aa35cb9570102797aa..96923ef71bb28ad07904d4b5d294f897
 +      )
 +    }
 +    // [custom] 요청 파일로 미생성 표시를 끄거나 대표 그림을 바꿈 — 씬 목록을 새로 읽는다
-+    if ((event.cleared?.scenes.length ?? 0) > 0 || (event.covers?.set.length ?? 0) > 0)
++    if (
++      (event.cleared?.scenes.length ?? 0) > 0 ||
++      (event.covers?.set.length ?? 0) > 0 ||
++      (event.keepCover?.pinned?.length ?? 0) > 0 ||
++      (event.pushedBack?.scenes.length ?? 0) > 0
++    )
 +      void useScenesStore.getState().load()
++    // [custom] 요청으로 씬을 복사함 — 새 프리셋이 생겼을 수 있어 프리셋 목록부터 새로 읽는다
++    if (event.copied && event.copied.scenes.length > 0) {
++      const scenes = useScenesStore.getState()
++      void scenes.loadPresets().then(() => scenes.load())
++      toast(
++        t(
++          'ui.customRequestScenesCopiedValue',
++          event.copied.to,
++          event.copied.scenes.length,
++          event.copied.imageCount
++        ),
++        'success'
++      )
++    }
++    if (event.pushedBack && event.pushedBack.scenes.length > 0)
++      toast(
++        t(
++          'ui.customRequestPushedBackValue',
++          event.pushedBack.preset,
++          event.pushedBack.scenes.length
++        ),
++        'success'
++      )
 +    if (event.renamed?.applied) {
 +      const scenes = useScenesStore.getState()
 +      if (event.renamed.presetId === scenes.activePresetId) void scenes.load()
@@ -19125,7 +20038,7 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea70005844dd7a 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..d8dd04c2bdb18a5c896db1c06b4848cb8ee94656 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
 @@ -104,6 +104,11 @@ export const EN = {
@@ -19140,7 +20053,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
    'ui.finishPositionEditing': 'Done',
    'ui.positionGridCount': 'Number of {0}',
    'ui.decreaseBatchCount': 'Decrease batch count',
-@@ -180,6 +185,325 @@ export const EN = {
+@@ -180,6 +185,328 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -19267,6 +20180,9 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
 +    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor", "contactSheet", "clearChanged" or "setCover")',
 +  'ui.customRequestNoPreset': 'The request names no preset',
 +  'ui.customRequestNoScenes': 'The request has no scene list',
++  'ui.customRequestScenesCopiedValue': 'Copied {1} scenes to {0} ({2} images)',
++  'ui.customRequestPushedBackValue':
++    '{0}: put the cover of {1} scenes back into their original scenes',
 +  'ui.customRequestCoverNotFoundValue': 'Scene {0} has no image {1}',
 +  'ui.customRequestSceneNotFoundValue': '{0}: scene not found',
 +  'ui.customRequestSceneAmbiguousValue': '{0}: more than one scene has this name',
@@ -19466,7 +20382,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +643,7 @@ export const EN = {
+@@ -319,6 +646,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -19474,7 +20390,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
    'ui.anlasPaidReasonCharacterReference': 'character reference',
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
-@@ -423,6 +748,11 @@ export const EN = {
+@@ -423,6 +751,11 @@ export const EN = {
    'ui.referenceTypeOutfit': 'Outfit',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': 'Prefer same outfit',
@@ -19486,7 +20402,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
    'ui.outfitReferenceUnsupported':
      "This model doesn't support Outfit references, so this one is skipped when generating.",
    'ui.encodesOnGenerate2AnlasCachedAfterward': 'Encodes on generate (2 Anlas, cached afterward)',
-@@ -676,6 +1006,8 @@ export const EN = {
+@@ -676,6 +1009,8 @@ export const EN = {
    'ui.directorAnalyze': 'Analyze',
    'ui.directorSelectTool': 'Pick a tool (double-click to run it right away)',
    'ui.directorOpenImageFirst': 'Open an image first',
@@ -19495,7 +20411,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
    'ui.directorInstantRun': 'Run director tools instantly',
    'ui.directorInstantRunHint':
      'A single click runs the tool (off: pick a tool, then press the button)',
-@@ -994,5 +1326,6 @@ export const EN = {
+@@ -994,5 +1329,6 @@ export const EN = {
    'ui.onboardingPromptSingleHint': 'All tags in one place.',
    'ui.onboardingPromptSplit': 'Three boxes',
    'ui.onboardingPromptSplitHint': 'Keep your usual tags fixed and edit only what changes.',
@@ -19504,7 +20420,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..90be711aeeecab594927ce71a3ea7000
 +  'ui.shortcutAlreadyInUse': 'Shortcut already assigned to "{0}"'
  } as const satisfies MessageCatalog
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda083af48e 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..0f340d7720cd9d4f37e03f2c4de081be7d0e9c0c 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
 @@ -102,6 +102,11 @@ export const KO = {
@@ -19519,7 +20435,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
    'ui.finishPositionEditing': '위치 편집 완료',
    'ui.positionGridCount': '{0} 개수',
    'ui.decreaseBatchCount': '배치 수 감소',
-@@ -178,6 +183,316 @@ export const KO = {
+@@ -178,6 +183,318 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -19643,6 +20559,8 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
 +    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor", "contactSheet", "clearChanged", "setCover" 중 하나)',
 +  'ui.customRequestNoPreset': '요청에 프리셋 이름이 없습니다',
 +  'ui.customRequestNoScenes': '요청에 씬 목록이 없습니다',
++  'ui.customRequestScenesCopiedValue': '{0}에 씬 {1}개를 복사했습니다 (그림 {2}장)',
++  'ui.customRequestPushedBackValue': '{0}: 씬 {1}개의 대표 그림을 원래 씬에 넣었습니다',
 +  'ui.customRequestCoverNotFoundValue': '씬 {0}에 그림 {1}이 없습니다',
 +  'ui.customRequestSceneNotFoundValue': '{0}: 씬을 찾을 수 없습니다',
 +  'ui.customRequestSceneAmbiguousValue': '{0}: 같은 이름의 씬이 여러 개입니다',
@@ -19836,7 +20754,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +628,7 @@ export const KO = {
+@@ -313,6 +630,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -19844,7 +20762,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
    'ui.anlasPaidReasonCharacterReference': '캐릭터 레퍼런스',
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
-@@ -415,6 +731,11 @@ export const KO = {
+@@ -415,6 +733,11 @@ export const KO = {
    'ui.referenceTypeOutfit': '의상',
    'ui.referenceTypeDelta': '델타',
    'ui.preferSameOutfit': '같은 의상 우선',
@@ -19856,7 +20774,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
    'ui.outfitReferenceUnsupported': '이 모델은 의상 레퍼런스를 지원하지 않아 생성 시 빠집니다.',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '생성 시 인코딩 (2 Anlas, 이후 캐시)',
    'ui.metadataVibeValue': '메타데이터 바이브 {0}',
-@@ -664,6 +985,7 @@ export const KO = {
+@@ -664,6 +987,7 @@ export const KO = {
    'ui.directorAnalyze': '분석하기',
    'ui.directorSelectTool': '툴을 골라 주세요 (더블클릭하면 바로 실행)',
    'ui.directorOpenImageFirst': '먼저 이미지를 열어 주세요',
@@ -19864,7 +20782,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
    'ui.directorInstantRun': '디렉터 툴 즉시 실행',
    'ui.directorInstantRunHint': '툴을 한 번 클릭하면 바로 실행 (끄면 고른 뒤 버튼으로 실행)',
    'ui.back': '뒤로',
-@@ -973,7 +1295,8 @@ export const KO = {
+@@ -973,7 +1297,8 @@ export const KO = {
    'ui.onboardingPromptSingleHint': '모든 태그를 한곳에 씁니다.',
    'ui.onboardingPromptSplit': '세 칸',
    'ui.onboardingPromptSplitHint': '자주 쓰는 태그는 고정해 두고 바꿀 부분만 고칩니다.',
@@ -19875,7 +20793,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..be3ee4f5988c49d1ddc31f7423eb3bda
  
  export type MessageId = keyof typeof KO
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80094f3fe7 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..425fba213a506b637f4f3e43456ceced8afb6f26 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
 @@ -101,6 +101,11 @@ export const ZH_CN = {
@@ -19890,7 +20808,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
    'ui.finishPositionEditing': '完成位置编辑',
    'ui.positionGridCount': '{0}数',
    'ui.decreaseBatchCount': '减少批次数量',
-@@ -176,6 +181,304 @@ export const ZH_CN = {
+@@ -176,6 +181,306 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -20011,6 +20929,8 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
 +    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes"、"renameScenes"、"censorModel"、"autoCensor"、"contactSheet"、"clearChanged" 或 "setCover"）',
 +  'ui.customRequestNoPreset': '请求中没有预设名称',
 +  'ui.customRequestNoScenes': '请求中没有场景列表',
++  'ui.customRequestScenesCopiedValue': '已将 {1} 个场景复制到 {0}（{2} 张图片）',
++  'ui.customRequestPushedBackValue': '{0}：已将 {1} 个场景的封面图放回原场景',
 +  'ui.customRequestCoverNotFoundValue': '场景 {0} 中没有图片 {1}',
 +  'ui.customRequestSceneNotFoundValue': '{0}：找不到场景',
 +  'ui.customRequestSceneAmbiguousValue': '{0}：有多个同名场景',
@@ -20195,7 +21115,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +613,7 @@ export const ZH_CN = {
+@@ -310,6 +615,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -20203,7 +21123,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
    'ui.anlasPaidReasonCharacterReference': '角色参考',
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
-@@ -412,6 +716,11 @@ export const ZH_CN = {
+@@ -412,6 +718,11 @@ export const ZH_CN = {
    'ui.referenceTypeOutfit': '服装',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': '优先相同服装',
@@ -20215,7 +21135,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
    'ui.outfitReferenceUnsupported': '此模型不支持服装参考，生成时将跳过此参考。',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '生成时编码（2 Anlas，之后缓存）',
    'ui.metadataVibeValue': '元数据氛围传递 {0}',
-@@ -656,6 +965,7 @@ export const ZH_CN = {
+@@ -656,6 +967,7 @@ export const ZH_CN = {
    'ui.directorAnalyze': '分析',
    'ui.directorSelectTool': '请选择工具（双击可直接执行）',
    'ui.directorOpenImageFirst': '请先打开图片',
@@ -20223,7 +21143,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
    'ui.directorInstantRun': '导演工具即时执行',
    'ui.directorInstantRunHint': '单击工具即直接执行（关闭时选择后点击按钮执行）',
    'ui.back': '后退',
-@@ -958,5 +1268,6 @@ export const ZH_CN = {
+@@ -958,5 +1270,6 @@ export const ZH_CN = {
    'ui.onboardingPromptSingleHint': '所有标签写在一处。',
    'ui.onboardingPromptSplit': '三个框',
    'ui.onboardingPromptSplitHint': '常用标签固定下来，只改需要变化的部分。',
@@ -20232,7 +21152,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..73858432c34c3661652db9b41abe2d80
 +  'ui.shortcutAlreadyInUse': '该快捷键已分配给“{0}”'
  } satisfies MessageCatalog
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32614df4c3 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ec8a008196f8ead591034728da798b3a37fdd57f 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -135,12 +135,47 @@ export interface QueueItem {
@@ -20318,7 +21238,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
  }
  
  /** 디렉터 툴 (augment-image req_type) */
-@@ -437,6 +493,55 @@ export interface Scene {
+@@ -437,6 +493,63 @@ export interface Scene {
    imageCount: number
    /** 즐겨찾기 보유 여부 — 카드 낙관적 썸네일 교체 억제용 (즐겨찾기가 썸네일 고정) */
    hasFavorite: boolean
@@ -20336,6 +21256,14 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
 +  img2img?: SceneImg2Img
 +  /** [custom] 씬별 캐릭터 프롬프트 — 있으면 사이드바 캐릭터 대신 이 인물들로 보낸다 */
 +  characters?: SceneCharacter[]
++  /** [custom] copyScenes로 만든 복사본이면 원래 자리 (복사할 때의 프리셋·씬 이름) */
++  origin?: SceneOrigin
++}
++
++/** [custom] 복사본 씬의 원래 자리 */
++export interface SceneOrigin {
++  preset: string
++  scene: string
 +}
 +
 +/** [custom] 씬별 캐릭터 프롬프트 한 명. x·y(0~1)가 없으면 위치는 NAI에 맡긴다 */
@@ -20374,7 +21302,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +607,306 @@ export interface RecoverableBackup {
+@@ -502,7 +615,347 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -20442,6 +21370,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
 +  skipped?: number
 +  /** `"markChanged": false`로 표시 없이 바꾼 있던 씬 수 (다시 뽑지 않음) */
 +  unmarked?: number
++  /** [custom] `keepCover`로 대표를 고정한 씬 수 */
++  keptCovers?: number
 +}
 +
 +/** [custom] 대표 세트 받기 결과 — 씬마다 카드에 보이는 대표 이미지(최신 즐겨찾기, 없으면 최신) 한 장씩 */
@@ -20607,6 +21537,45 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
 +    set: { scene: string; file: string }[]
 +    missing: string[]
 +  }
++  /** [custom] `"action": "copyScenes"` 요청으로 복사한 씬 */
++  copied?: {
++    to: string
++    toPresetId: number
++    /** to 프리셋을 새로 만듦 */
++    created: boolean
++    /** 복사한 그림 범위 — all · cover · latest */
++    images: 'all' | 'cover' | 'latest'
++    scenes: { from: SceneOrigin; to: string; images: number }[]
++    /** 복사한 그림 수 */
++    imageCount: number
++    /** 못 찾은 원래 씬 (`프리셋 씬`) */
++    missing: string[]
++    /** 같은 이름 씬이 이미 있어 건너뛴 복사본 이름 */
++    exists: string[]
++    /** 파일이 없어 못 옮긴 그림 수 */
++    missingFiles?: number
++  }
++  /** [custom] `"action": "pushBackToOrigin"` 요청으로 원래 씬에 넣은 대표 그림 */
++  pushedBack?: {
++    preset: string
++    scenes: {
++      scene: string
++      origin: SceneOrigin
++      file: string
++      /** 원래 씬 대표로 정함 */
++      cover: boolean
++      /** 전에 보낸 그림을 고쳐 씀 (새로 넣지 않음) */
++      updated: boolean
++    }[]
++    /** 원래 자리가 없는 씬 (복사본이 아님) */
++    noOrigin: string[]
++    /** 원래 씬을 찾을 수 없는 씬 */
++    lost: string[]
++    /** 그림이 없는 씬 */
++    noImage: string[]
++  }
++  /** [custom] `"action": "keepCover"` 요청 — 프리셋 기본값, 또는 지금 고정한 씬 */
++  keepCover?: { preset: string; enabled?: boolean; pinned?: string[] }
 +  /** `"action": "censorModel"` 요청으로 바꾼 딸깍 모델 파일 */
 +  censorModel?: string
 +  /** `"action": "autoCensor"` 요청으로 돌린 전체 딸깍 결과 */
@@ -20681,7 +21650,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +1032,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +1081,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -20706,7 +21675,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +1089,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +1138,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -20716,7 +21685,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -797,6 +1220,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1269,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -20726,7 +21695,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1257,72 @@ export interface IpcInvokeMap {
+@@ -831,14 +1306,72 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -20801,7 +21770,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1427,13 @@ export interface IpcEventMap {
+@@ -943,6 +1476,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -20815,7 +21784,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..ebafe69cbbafd98fb35798767e5dde32
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1450,16 @@ export interface IpcEventMap {
+@@ -959,6 +1499,16 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -23337,10 +24306,10 @@ index 0000000000000000000000000000000000000000..c94c12598df1fd17a9004633ebbfe3c1
 +})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ddfecd6f6b25f6f9c403235e1ca64638cf1452b
+index 0000000000000000000000000000000000000000..55b32b445290949358c4251ab06cb01530ee6047
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,294 @@
 +import { spawn } from 'child_process'
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { request } from 'http'
@@ -23368,11 +24337,13 @@ index 0000000000000000000000000000000000000000..4ddfecd6f6b25f6f9c403235e1ca6463
 +
 +const BRIDGE = resolve(__dirname, '../resources/nais3-mcp-bridge.cjs')
 +const generated: { file: string; presetId: number; sceneIds: number[] }[] = []
++const requested: { file: string; copied?: unknown }[] = []
 +
 +beforeEach(() => {
 +  environment.directory = mkdtempSync(join(tmpdir(), 'nais3-custom-mcp-'))
 +  initDb()
 +  generated.length = 0
++  requested.length = 0
 +})
 +afterEach(() => {
 +  stopMcpServer()
@@ -23388,7 +24359,8 @@ index 0000000000000000000000000000000000000000..4ddfecd6f6b25f6f9c403235e1ca6463
 +    version: '1.0.33011',
 +    queueStatus: () => ({ items: [], running: false, delayMs: 0 }) as never,
 +    generate: (file, presetId, sceneIds) => generated.push({ file, presetId, sceneIds }),
-+    imported: () => undefined
++    imported: () => undefined,
++    requestDone: (event) => requested.push(event)
 +  })
 +  const info = mcpInfoPath(environment.directory)
 +  await vi.waitFor(() => expect(existsSync(info)).toBe(true))
@@ -23475,6 +24447,8 @@ index 0000000000000000000000000000000000000000..4ddfecd6f6b25f6f9c403235e1ca6463
 +          'nais_generate',
 +          'nais_generation_status',
 +          'nais_queue_status',
++          'nais_copy_scenes',
++          'nais_push_back',
 +          'nais_request'
 +        ])
 +      )
@@ -23560,6 +24534,53 @@ index 0000000000000000000000000000000000000000..4ddfecd6f6b25f6f9c403235e1ca6463
 +      recordMcpReport(`mcp:${job7}`, { done: true, generated: 2, failed: 0, scenes: [] })
 +      const status = await bridge(info, [call(1, 'nais_generation_status', { job: job7 })])
 +      expect(json(status.get(1))).toMatchObject({ done: true, generated: 2 })
++    }
++  )
++
++  it(
++    'copies scenes, pushes the cover back and keeps covers on generate',
++    { timeout: 60_000 },
++    async () => {
++      const preset = createPreset('주루마블_한서진_N1_1')
++      const a = createScene(preset, '195')
++      const dir = join(environment.directory, 'pics')
++      mkdirSync(dir, { recursive: true })
++      const pic = join(dir, '195.png')
++      writeFileSync(pic, 'raw')
++      getDb()
++        .prepare(
++          `INSERT INTO images (file_path, payload_json, kind, seed, scene_id, favorite, created_at) VALUES (?, '{}', 'scene', 1, ?, 0, datetime('now'))`
++        )
++        .run(pic, a)
++      const info = await start()
++      const answers = await bridge(info, [
++        call(1, 'nais_copy_scenes', {
++          to: '주루마블_찐빠수정_1',
++          items: [{ preset: '주루마블_한서진_N1_1', scenes: ['195'] }]
++        }),
++        call(2, 'nais_list_scenes', { preset: '주루마블_찐빠수정_1' }),
++        call(3, 'nais_push_back', { preset: '주루마블_찐빠수정_1' }),
++        call(4, 'nais_generate', {
++          preset: '주루마블_한서진_N1_1',
++          scenes: ['195'],
++          keepCover: true
++        })
++      ])
++      expect(json(answers.get(1)).copied).toMatchObject({
++        created: true,
++        scenes: [{ to: '한서진_N1_1_195', images: 1 }]
++      })
++      expect((json(answers.get(2)).scenes as { origin?: unknown }[])[0].origin).toEqual({
++        preset: '주루마블_한서진_N1_1',
++        scene: '195'
++      })
++      expect(json(answers.get(3)).pushedBack).toMatchObject({
++        scenes: [{ scene: '한서진_N1_1_195', cover: true, updated: false }]
++      })
++      // 되돌리면서 대표로 정했으니 이미 즐겨찾기가 있다 — 새로 고정할 것은 없다
++      expect(json(answers.get(4)).keptCovers).toBe(0)
++      expect(requested.map((r) => r.file)).toEqual(['MCP', 'MCP'])
++      expect(listScenes(preset)[0].imageCount).toBe(2)
 +    }
 +  )
 +
@@ -24961,6 +25982,429 @@ index 0000000000000000000000000000000000000000..79b8b0e7e916041dd70185ffae497705
 +    generate(id)
 +    updateScene(id, { prompt: 'two' })
 +    expect(getSceneBase(id)?.prompt).toBe('one')
++  })
++})
+diff --git a/tests/custom-scene-copy.integration.ts b/tests/custom-scene-copy.integration.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca60ffddd3142fad87ab4722f50c0ffb6a25fecc
+--- /dev/null
++++ b/tests/custom-scene-copy.integration.ts
+@@ -0,0 +1,417 @@
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
++import { tmpdir } from 'os'
++import { join } from 'path'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { closeDb, getDb, initDb } from '../src/main/db'
++import { censorStateOf } from '../src/main/custom/censor'
++import { isPresetKeepCover, keepCoverBeforeSave, pinCovers } from '../src/main/custom/keep-cover'
++import { copyName, presetShort } from '../src/main/custom/scene-copy'
++import { runWatchRequest } from '../src/main/custom/top-set'
++import { importWatchFile } from '../src/main/custom/watch-folder'
++import {
++  appendTags,
++  createPreset,
++  createScene,
++  getScene,
++  listPresets,
++  listScenes,
++  setSceneCharacters,
++  setSceneImg2Img,
++  setSceneMemo,
++  updateScene
++} from '../src/main/scenes/repo'
++
++// [custom] 씬 복사·원래 자리·되돌리기·대표 유지·보낸 칸만 바꾸기
++const environment = vi.hoisted(() => ({ directory: '' }))
++vi.mock('electron', () => ({
++  app: { getPath: () => environment.directory, getLocale: () => 'ko' },
++  BrowserWindow: { getFocusedWindow: () => null, getAllWindows: () => [] },
++  dialog: {},
++  shell: { trashItem: async (): Promise<void> => undefined }
++}))
++
++beforeEach(() => {
++  environment.directory = mkdtempSync(join(tmpdir(), 'nais3-custom-copy-'))
++  initDb()
++})
++afterEach(() => {
++  closeDb()
++  rmSync(environment.directory, { recursive: true, force: true })
++})
++
++let seq = 0
++function addImage(
++  sceneId: number,
++  body: string,
++  { favorite = false, created = '2026-12-01 00:00:00' } = {}
++): { id: number; path: string } {
++  const path = join(environment.directory, 'src', `img-${++seq}.png`)
++  mkdirSync(join(path, '..'), { recursive: true })
++  writeFileSync(path, body)
++  const row = getDb()
++    .prepare(
++      `INSERT INTO images (file_path, payload_json, kind, scene_id, favorite, created_at, seed)
++       VALUES (?, '{"p":1}', 'scene', ?, ?, ?, 42) RETURNING id`
++    )
++    .get(path, sceneId, favorite ? 1 : 0, created) as { id: number }
++  return { id: row.id, path }
++}
++
++/** 칠한 그림 기록 — source = 칠하기 전 원본 */
++function censored(image: { id: number; path: string }, source: string, auto = false): void {
++  censorStateOf('x') // 표 만들기
++  getDb()
++    .prepare(
++      'INSERT INTO custom_censor (image_id, file_path, source_path, mask, auto) VALUES (?, ?, ?, ?, ?)'
++    )
++    .run(image.id, image.path, source, Buffer.from('mask'), auto ? 1 : 0)
++}
++
++async function request(body: Record<string, unknown>): Promise<Record<string, unknown>> {
++  const dir = join(environment.directory, 'watch')
++  mkdirSync(dir, { recursive: true })
++  const name = `r${++seq}.request.json`
++  writeFileSync(join(dir, name), JSON.stringify(body))
++  await runWatchRequest(dir, name, { trash: async () => undefined })
++  return JSON.parse(
++    readFileSync(join(dir, name.replace('.request.json', '.result.json')), 'utf8')
++  ) as Record<string, unknown>
++}
++
++const presetId = (name: string): number => listPresets().find((p) => p.name === name)!.id
++const sceneByName = (preset: string, name: string): ReturnType<typeof listScenes>[number] =>
++  listScenes(presetId(preset)).find((s) => s.name === name)!
++const imagesOf = (sceneId: number): { id: number; file_path: string; favorite: number }[] =>
++  getDb()
++    .prepare(
++      'SELECT id, file_path, favorite, created_at, seed, payload_json FROM images WHERE scene_id = ? ORDER BY id'
++    )
++    .all(sceneId) as { id: number; file_path: string; favorite: number }[]
++
++describe('custom: scene copy', () => {
++  it('builds copy names from the preset and scene', () => {
++    expect(presetShort('주루마블_한서진_N1_1')).toBe('한서진_N1_1')
++    expect(presetShort('기본')).toBe('기본')
++    expect(copyName('{presetShort}_{scene}', '주루마블_한서진_N1_1', '195')).toBe('한서진_N1_1_195')
++    expect(copyName('{preset}-{scene}', '주루마블_P3_1', '34')).toBe('주루마블_P3_1-34')
++  })
++
++  it('copies scenes with images, censor records and origin, and skips names already there', async () => {
++    const a = createPreset('주루마블_한서진_N1_1')
++    const b = createPreset('주루마블_백설아_N1_1')
++    const a38 = createScene(a, '38')
++    const a37 = createScene(a, '37')
++    const b38 = createScene(b, '38')
++    updateScene(a38, {
++      prompt: 'girl, hand',
++      negativePrompt: 'bad hands',
++      width: 832,
++      height: 1216
++    })
++    setSceneMemo(a38, '손 찐빠')
++    setSceneCharacters(a38, [{ prompt: 'a', negativePrompt: '', x: 0.5, y: 0.5 }])
++    setSceneImg2Img(a38, { source: '37', strength: 0.5, noise: 0 })
++    updateScene(b38, { prompt: 'other' })
++    const raw = addImage(a38, 'raw', { created: '2026-12-02 00:00:00' })
++    const paint = addImage(a38, 'painted', { created: '2026-12-02 00:00:00' })
++    censored(paint, raw.path, true)
++    addImage(b38, 'b-cover')
++    addImage(a37, 'a37')
++
++    const result = await request({
++      action: 'copyScenes',
++      to: '주루마블_찐빠수정_1',
++      items: [
++        { preset: '주루마블_한서진_N1_1', scenes: ['38', '없음'] },
++        { preset: '주루마블_백설아_N1_1', scenes: ['38'] }
++      ]
++    })
++    const copied = result.copied as Record<string, unknown>
++    expect(copied).toMatchObject({
++      to: '주루마블_찐빠수정_1',
++      created: true,
++      images: 'all',
++      imageCount: 3,
++      missing: ['주루마블_한서진_N1_1 없음'],
++      exists: []
++    })
++    expect(copied.scenes).toEqual([
++      { from: { preset: '주루마블_한서진_N1_1', scene: '38' }, to: '한서진_N1_1_38', images: 2 },
++      { from: { preset: '주루마블_백설아_N1_1', scene: '38' }, to: '백설아_N1_1_38', images: 1 }
++    ])
++
++    const copy = sceneByName('주루마블_찐빠수정_1', '한서진_N1_1_38')
++    expect(copy).toMatchObject({
++      prompt: 'girl, hand',
++      negativePrompt: 'bad hands',
++      memo: '손 찐빠',
++      origin: { preset: '주루마블_한서진_N1_1', scene: '38' },
++      imageCount: 2
++    })
++    expect(copy.characters).toEqual([{ prompt: 'a', negativePrompt: '', x: 0.5, y: 0.5 }])
++    // i2i가 같은 프리셋의 37번을 가리키면, 다른 프리셋에서는 그 씬의 대표 그림 경로로 바꾼다
++    expect(copy.img2img?.source).toMatch(/img-\d+\.png$/)
++    const images = imagesOf(copy.id) as unknown as {
++      file_path: string
++      created_at: string
++      seed: number
++      payload_json: string
++    }[]
++    expect(images.map((i) => readFileSync(i.file_path, 'utf8'))).toEqual(['raw', 'painted'])
++    expect(images[0].file_path).toContain(join('주루마블_찐빠수정_1', '한서진_N1_1_38'))
++    expect(images.map((i) => i.created_at)).toEqual(['2026-12-02 00:00:00', '2026-12-02 00:00:00'])
++    expect(images[0]).toMatchObject({ seed: 42, payload_json: '{"p":1}' })
++    // 칠한 기록 — 원본도 같이 복사했으니 원본 경로가 복사본 쪽으로
++    const record = getDb()
++      .prepare('SELECT * FROM custom_censor WHERE file_path = ?')
++      .get(images[1].file_path) as { source_path: string; auto: number }
++    expect(record).toMatchObject({ source_path: images[0].file_path, auto: 1 })
++    expect(censorStateOf(images[1].file_path)).toBe('auto')
++    // 원본은 그대로
++    expect(imagesOf(a38)).toHaveLength(2)
++    expect(getScene(a38)?.origin).toBeUndefined()
++
++    const again = await request({
++      action: 'copyScenes',
++      to: '주루마블_찐빠수정_1',
++      items: [{ preset: '주루마블_한서진_N1_1', scenes: ['38'] }]
++    })
++    expect(again.copied).toMatchObject({ created: false, scenes: [], exists: ['한서진_N1_1_38'] })
++    expect(listScenes(presetId('주루마블_찐빠수정_1'))).toHaveLength(2)
++  })
++
++  it('copies only the cover or the latest image when asked', async () => {
++    const a = createPreset('주루마블_P3_1')
++    const s = createScene(a, '34')
++    addImage(s, 'old')
++    addImage(s, 'fav', { favorite: true })
++    addImage(s, 'new')
++    await request({
++      action: 'copyScenes',
++      to: '표지',
++      images: 'cover',
++      items: [{ preset: '주루마블_P3_1', scenes: ['34'] }]
++    })
++    await request({
++      action: 'copyScenes',
++      to: '최신',
++      images: 'latest',
++      name: '{preset}-{scene}',
++      items: [{ preset: '주루마블_P3_1', scenes: [34] }]
++    })
++    const cover = imagesOf(sceneByName('표지', 'P3_1_34').id)
++    expect(cover.map((i) => readFileSync(i.file_path, 'utf8'))).toEqual(['fav'])
++    expect(cover[0].favorite).toBe(1)
++    const latest = imagesOf(sceneByName('최신', '주루마블_P3_1-34').id)
++    expect(latest.map((i) => readFileSync(i.file_path, 'utf8'))).toEqual(['new'])
++  })
++
++  it('does not create the target preset when no scene was found', async () => {
++    const result = await request({
++      action: 'copyScenes',
++      to: '빈',
++      items: [{ preset: '없는 프리셋', scenes: ['1'] }]
++    })
++    expect(result.ok).toBe(false)
++    expect(listPresets().some((p) => p.name === '빈')).toBe(false)
++  })
++
++  it('exports a copy preset by origin', async () => {
++    const a = createPreset('주루마블_백설아_D1_1')
++    const s = createScene(a, '166')
++    addImage(s, 'cover')
++    await request({
++      action: 'copyScenes',
++      to: 'fix',
++      items: [{ preset: '주루마블_백설아_D1_1', scenes: ['166'] }]
++    })
++    const plain = createScene(presetId('fix'), '따로')
++    addImage(plain, 'plain')
++    const out = join(environment.directory, 'out')
++    const result = await request({
++      action: 'exportTopSet',
++      preset: 'fix',
++      to: out,
++      byOrigin: true,
++      format: 'original'
++    })
++    expect(result.ok).toBe(true)
++    expect(readFileSync(join(out, '주루마블_백설아_D1_1', '166.png'), 'utf8')).toBe('cover')
++    expect(readFileSync(join(out, '따로.png'), 'utf8')).toBe('plain')
++  })
++
++  it('pushes the copy cover back to the origin scene and rewrites it on a second push', async () => {
++    const a = createPreset('주루마블_정아현_N1_1')
++    const s = createScene(a, '31')
++    addImage(s, 'raw', { favorite: true })
++    addImage(s, 'regen')
++    await request({
++      action: 'copyScenes',
++      to: 'fix',
++      items: [{ preset: '주루마블_정아현_N1_1', scenes: ['31'] }]
++    })
++    const copy = sceneByName('fix', '정아현_N1_1_31')
++    // 복사본에서 검열한 그림
++    const painted = addImage(copy.id, 'painted-1')
++    censored(painted, imagesOf(copy.id)[1].file_path)
++    getDb().prepare('UPDATE images SET favorite = 0 WHERE scene_id = ?').run(copy.id)
++
++    const first = await request({
++      action: 'pushBackToOrigin',
++      preset: 'fix',
++      scenes: ['정아현_N1_1_31']
++    })
++    const pushed = first.pushedBack as { scenes: { updated: boolean; cover: boolean }[] }
++    expect(pushed.scenes).toMatchObject([
++      {
++        scene: '정아현_N1_1_31',
++        origin: { preset: '주루마블_정아현_N1_1', scene: '31' },
++        cover: true,
++        updated: false
++      }
++    ])
++    const origin = imagesOf(s)
++    expect(origin).toHaveLength(3)
++    const placed = origin[2]
++    expect(readFileSync(placed.file_path, 'utf8')).toBe('painted-1')
++    expect(origin.map((i) => i.favorite)).toEqual([0, 0, 1])
++    expect(sceneByName('주루마블_정아현_N1_1', '31').thumbnailPath).toBe(placed.file_path)
++    expect(censorStateOf(placed.file_path)).toBe('manual')
++
++    // 다시 칠해 같은 그림 파일을 고쳐 쓴 뒤 다시 보낸다 — 새로 넣지 않는다
++    writeFileSync(painted.path, 'painted-2')
++    const second = await request({ action: 'pushBackToOrigin', preset: 'fix' })
++    expect((second.pushedBack as { scenes: { updated: boolean }[] }).scenes[0].updated).toBe(true)
++    expect(imagesOf(s)).toHaveLength(3)
++    expect(readFileSync(placed.file_path, 'utf8')).toBe('painted-2')
++  })
++
++  it('reports scenes that are not copies', async () => {
++    const a = createPreset('그냥')
++    createScene(a, '1')
++    const result = await request({ action: 'pushBackToOrigin', preset: '그냥', scenes: ['1'] })
++    expect(result.pushedBack).toMatchObject({ scenes: [], noOrigin: ['1'] })
++  })
++})
++
++describe('custom: keep cover', () => {
++  it('pins the current cover so a new image goes to the back', async () => {
++    const a = createPreset('검열끝')
++    const s = createScene(a, '1')
++    const empty = createScene(a, '2')
++    addImage(s, 'censored')
++    expect(pinCovers([s, empty])).toEqual([s])
++    addImage(s, 'regen')
++    expect(readFileSync(sceneByName('검열끝', '1').thumbnailPath, 'utf8')).toBe('censored')
++    // 이미 즐겨찾기가 있으면 그대로
++    expect(pinCovers([s])).toEqual([])
++  })
++
++  it('keeps covers by preset default before saving, set by request', async () => {
++    const a = createPreset('기본값')
++    const s = createScene(a, '1')
++    addImage(s, 'censored')
++    const on = await request({ action: 'keepCover', preset: '기본값', enabled: true })
++    expect(on.keepCover).toEqual({ preset: '기본값', enabled: true })
++    expect(isPresetKeepCover(a)).toBe(true)
++    keepCoverBeforeSave({ id: s, presetId: a })
++    addImage(s, 'regen')
++    expect(readFileSync(sceneByName('기본값', '1').thumbnailPath, 'utf8')).toBe('censored')
++    await request({ action: 'keepCover', preset: '기본값', enabled: false })
++    expect(isPresetKeepCover(a)).toBe(false)
++  })
++
++  it('pins covers now for listed scenes', async () => {
++    const a = createPreset('지금')
++    const s = createScene(a, '1')
++    createScene(a, '2')
++    addImage(s, 'x')
++    const result = await request({ action: 'keepCover', preset: '지금', scenes: ['1', '2', '3'] })
++    expect(result.keepCover).toEqual({ preset: '지금', pinned: ['1'] })
++    expect(result.errors).toHaveLength(1)
++  })
++
++  it('pins covers from a scene JSON with keepCover', () => {
++    const a = createPreset('불러오기')
++    const s = createScene(a, '1')
++    updateScene(s, { prompt: 'old' })
++    addImage(s, 'censored')
++    const dir = join(environment.directory, 'watch')
++    mkdirSync(dir, { recursive: true })
++    writeFileSync(
++      join(dir, 'k.json'),
++      JSON.stringify({
++        preset: '불러오기',
++        keepCover: true,
++        scenes: [{ name: '1', prompt: 'new' }]
++      })
++    )
++    const event = importWatchFile(dir, 'k.json')
++    expect(event).toMatchObject({ ok: true, updated: 1, keptCovers: 1 })
++    addImage(s, 'regen')
++    expect(readFileSync(sceneByName('불러오기', '1').thumbnailPath, 'utf8')).toBe('censored')
++  })
++})
++
++describe('custom: patch import', () => {
++  it('appends tags without duplicates', () => {
++    expect(appendTags('a, b', 'B, c,  d ')).toBe('a, b, c, d')
++    expect(appendTags('a, b, ', 'c')).toBe('a, b, c')
++    expect(appendTags('', 'c')).toBe('c')
++    expect(appendTags('a', 'a')).toBe('a')
++    expect(appendTags('a', undefined)).toBe('a')
++  })
++
++  it('changes only the sent fields in patch mode', () => {
++    const a = createPreset('패치')
++    const s = createScene(a, '1')
++    updateScene(s, { prompt: 'girl, smile', negativePrompt: 'lowres', width: 1216, height: 832 })
++    const dir = join(environment.directory, 'watch')
++    mkdirSync(dir, { recursive: true })
++    const load = (body: unknown): ReturnType<typeof importWatchFile> => {
++      writeFileSync(join(dir, 'p.json'), JSON.stringify(body))
++      return importWatchFile(dir, 'p.json')
++    }
++    // patch 없이 네거티브만 보내면 그대로 (지금 동작)
++    expect(load({ preset: '패치', scenes: [{ name: '1', negativePrompt: 'x' }] })).toMatchObject({
++      updated: 0
++    })
++    expect(
++      load({ preset: '패치', mode: 'patch', scenes: [{ name: '1', negativePrompt: 'bad hands' }] })
++    ).toMatchObject({ updated: 1 })
++    expect(getScene(s)).toMatchObject({
++      prompt: 'girl, smile',
++      negativePrompt: 'bad hands',
++      width: 1216,
++      height: 832,
++      pending: true
++    })
++    expect(
++      load({
++        preset: '패치',
++        scenes: [{ name: '1', negativeAppend: 'bad hands, extra fingers', promptAppend: 'blush' }]
++      })
++    ).toMatchObject({ updated: 1 })
++    expect(getScene(s)).toMatchObject({
++      prompt: 'girl, smile, blush',
++      negativePrompt: 'bad hands, extra fingers'
++    })
++    // 같은 태그를 또 붙이면 바뀐 것이 없다
++    expect(
++      load({ preset: '패치', scenes: [{ name: '1', negativeAppend: 'extra fingers' }] })
++    ).toMatchObject({ updated: 0, unchanged: 1 })
++    // 없는 씬은 prompt가 있으면 새로 만들고, 없으면 건너뛴다
++    expect(
++      load({
++        preset: '패치',
++        mode: 'patch',
++        scenes: [
++          { name: '2', prompt: 'new', negativeAppend: 'lowres' },
++          { name: '3', negativePrompt: 'x' }
++        ]
++      })
++    ).toMatchObject({ added: 1, skipped: 1 })
++    expect(sceneByName('패치', '2')).toMatchObject({ prompt: 'new', negativePrompt: 'lowres' })
++    expect(existsSync(dir)).toBe(true)
 +  })
 +})
 diff --git a/tests/custom-scene-double-click.test.ts b/tests/custom-scene-double-click.test.ts
@@ -26616,10 +28060,10 @@ index 0000000000000000000000000000000000000000..da45529f55df35f0f9fbd5c495af6ce8
 +})
 diff --git a/tests/custom-top-set.integration.ts b/tests/custom-top-set.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..645403b5ce3ee25eeb61e0f5b05186c56e677849
+index 0000000000000000000000000000000000000000..807c713b2e440dc77058bdb019b3a255526cf1d3
 --- /dev/null
 +++ b/tests/custom-top-set.integration.ts
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,620 @@
 +import {
 +  existsSync,
 +  mkdirSync,
@@ -26872,13 +28316,14 @@ index 0000000000000000000000000000000000000000..645403b5ce3ee25eeb61e0f5b05186c5
 +      presets: ['a'],
 +      to: 'C:\\x',
 +      subfolders: null,
-+      format: null
++      format: null,
++      byOrigin: false
 +    })
 +    expect(
 +      parseTopSetRequest(
 +        JSON.stringify({ action: 'exportTopSet', presets: ['a', 'b', 'a'], subfolders: false })
 +      )
-+    ).toEqual({ presets: ['a', 'b'], to: null, subfolders: false, format: null })
++    ).toEqual({ presets: ['a', 'b'], to: null, subfolders: false, format: null, byOrigin: false })
 +    expect(typeof parseTopSetRequest('{"preset":"a"}')).toBe('string') // action 없음
 +    expect(typeof parseTopSetRequest('{"action":"exportTopSet"}')).toBe('string')
 +    expect(typeof parseTopSetRequest('not json')).toBe('string')
