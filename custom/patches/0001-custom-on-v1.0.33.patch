@@ -3354,10 +3354,11 @@ index 0000000000000000000000000000000000000000..4e6942f67e7b9a8ce029a8fc706ff89c
 +}
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d70b5332c8fbb6b85d9a004bc98f6e6dcf84f415
+index 0000000000000000000000000000000000000000..76eba07999d7b8a1ab405bed62ce2a864acf9f09
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,730 @@
++import { execFileSync } from 'child_process'
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 +import { createServer, type IncomingMessage, type Server } from 'http'
@@ -3965,6 +3966,30 @@ index 0000000000000000000000000000000000000000..d70b5332c8fbb6b85d9a004bc98f6e6d
 +      }
 +    }
 +  ]
++}
++
++/**
++ * [custom] Claude 앱이 띄운 MCP 다리 프로세스를 끈다 (Windows).
++ * 다리는 설치 폴더의 NAIS3.exe를 Node로 돌리므로, 켜져 있으면 업데이트 설치기가 실행 파일을 덮어쓰지 못한다.
++ * 끈 다리는 Claude 앱을 다시 켜면 새 판으로 다시 뜬다. 실패해도 조용히 넘어간다.
++ */
++export function stopMcpBridges(): void {
++  if (process.platform !== 'win32') return
++  const script =
++    'Get-CimInstance Win32_Process | ' +
++    "Where-Object { $_.Name -eq 'NAIS3.exe' -and $_.ProcessId -ne " +
++    String(process.pid) +
++    " -and $_.CommandLine -like '*nais3-mcp-bridge*' } | " +
++    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }'
++  try {
++    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
++      timeout: 10_000,
++      windowsHide: true,
++      stdio: 'ignore'
++    })
++  } catch {
++    // 못 꺼도 업데이트는 그대로 시도한다
++  }
 +}
 +
 +/** 접속 정보 파일 — 다리가 읽는다 */
@@ -8157,6 +8182,40 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..94bea0b404947265c5445f90512c4de1
  }
  
  type ZipEntry = { file_path: string; name: string }
+diff --git a/src/main/updater.ts b/src/main/updater.ts
+index 66b3774989935f9fbd754b7a516f070853e003be..c6f363f99187b63fda948f1b5befddad5140b660 100644
+--- a/src/main/updater.ts
++++ b/src/main/updater.ts
+@@ -8,6 +8,7 @@ import { basename, join, resolve } from 'path'
+ import { promisify } from 'util'
+ import { broadcast } from './ipc'
+ import { t } from './i18n'
++import { stopMcpBridges } from './custom/mcp-server'
+ 
+ // electron-updater는 CJS — ESM에서 named import가 깨질 수 있어 default에서 구조분해
+ const { autoUpdater } = electronUpdater
+@@ -44,10 +45,20 @@ export function setupUpdater(): void {
+   autoUpdater.on('download-progress', (p) => {
+     broadcast('update:status', { state: 'downloading', percent: Math.round(p.percent) })
+   })
++  let downloaded = false
+   autoUpdater.on('update-downloaded', () => {
++    downloaded = true
+     broadcast('update:status', { state: 'downloaded' })
+     // 자동 진행 — 잠깐 상태를 보여준 뒤 재시작 설치
+-    setTimeout(() => autoUpdater.quitAndInstall(), 1200)
++    // [custom] Claude 앱이 띄운 MCP 다리(NAIS3.exe)가 실행 파일을 잡고 있으면 설치기가 덮어쓰지 못한다
++    setTimeout(() => {
++      stopMcpBridges()
++      autoUpdater.quitAndInstall()
++    }, 1200)
++  })
++  // [custom] 받아 둔 업데이트를 끌 때 설치하는 길도 같다
++  app.on('before-quit', () => {
++    if (downloaded) stopMcpBridges()
+   })
+   autoUpdater.on('error', (err) => {
+     broadcast('update:status', { state: 'error', message: err?.message ?? String(err) })
 diff --git a/src/renderer/src/App.tsx b/src/renderer/src/App.tsx
 index 210b4ad8e6408d42543b04d7a1c2128aaccd691c..1bd71c26e52a8c5c9cab0875c511b3098fc27227 100644
 --- a/src/renderer/src/App.tsx
