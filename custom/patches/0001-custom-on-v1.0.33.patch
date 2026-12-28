@@ -200,10 +200,10 @@ index 41fe173dfbeb60bba22886beb70102b321b5e44b..90abc42da88e18a54eacaf641258fe5d
  # (in minutes). pnpm 11 defaults to 1 day.
 diff --git a/resources/nais3-mcp-bridge.cjs b/resources/nais3-mcp-bridge.cjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd1ff99c36440fbcbb390426ae6ad49138b840d0
+index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac53def44b3
 --- /dev/null
 +++ b/resources/nais3-mcp-bridge.cjs
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,155 @@
 +#!/usr/bin/env node
 +/*
 + * [custom] NAIS3 MCP 다리 — Claude 데스크톱 앱이 띄우는 stdio MCP 서버.
@@ -221,13 +221,29 @@ index 0000000000000000000000000000000000000000..fd1ff99c36440fbcbb390426ae6ad491
 + */
 +/* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/explicit-function-return-type */
 +'use strict'
-+const { readFileSync } = require('fs')
-+const { join } = require('path')
++const { readFileSync, statSync } = require('fs')
++const { dirname, join } = require('path')
 +const http = require('http')
 +
 +const infoPath =
 +  process.argv[2] ||
 +  join(process.env.APPDATA || join(require('os').homedir(), '.config'), 'NAIS3', 'custom-mcp.json')
++
++// NAIS3가 업데이트를 설치하기 직전에 이 표시를 남긴다 — 다리가 NAIS3.exe를 잡고 있으면
++// 설치기가 실행 파일을 덮어쓰지 못하므로, 표시가 있으면 곧바로 끝낸다(Claude 앱이 다시 띄워도 바로 끝).
++// 오래된 표시(10분 넘음)는 업데이트가 끝났거나 실패한 것이라 무시한다.
++const updatingPath = join(dirname(infoPath), 'custom-mcp.updating')
++function updating() {
++  try {
++    return Date.now() - statSync(updatingPath).mtimeMs < 10 * 60 * 1000
++  } catch {
++    return false
++  }
++}
++if (updating()) process.exit(0)
++setInterval(() => {
++  if (updating()) process.exit(0)
++}, 1000).unref()
 +
 +function readInfo() {
 +  try {
@@ -3286,10 +3302,10 @@ index 0000000000000000000000000000000000000000..a9343a6830bfe02a0be811753bed8329
 +} from '../scenes/repo'
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4d4a3f9a0d7378aad67f3ebd2f8afe1f169076a2
+index 0000000000000000000000000000000000000000..cd0a58ab655e8d74271983ccff7d0e616ebe56b8
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,813 @@
 +import { execFileSync } from 'child_process'
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
@@ -3979,7 +3995,15 @@ index 0000000000000000000000000000000000000000..4d4a3f9a0d7378aad67f3ebd2f8afe1f
 + * 다리는 설치 폴더의 NAIS3.exe를 Node로 돌리므로, 켜져 있으면 업데이트 설치기가 실행 파일을 덮어쓰지 못한다.
 + * 끈 다리는 Claude 앱을 다시 켜면 새 판으로 다시 뜬다. 실패해도 조용히 넘어간다.
 + */
-+export function stopMcpBridges(): void {
++export function stopMcpBridges(userData?: string): void {
++  // 다리에게 끝내라는 표시 — 다리가 1초마다 보고 스스로 끝내고, Claude 앱이 다시 띄워도 바로 끝낸다
++  if (userData) {
++    try {
++      writeFileSync(join(userData, 'custom-mcp.updating'), new Date().toISOString())
++    } catch {
++      // 표시를 못 남겨도 아래에서 프로세스를 끈다
++    }
++  }
 +  if (process.platform !== 'win32') return
 +  const script =
 +    'Get-CimInstance Win32_Process | ' +
@@ -3989,7 +4013,7 @@ index 0000000000000000000000000000000000000000..4d4a3f9a0d7378aad67f3ebd2f8afe1f
 +    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }'
 +  try {
 +    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-+      timeout: 10_000,
++      timeout: 20_000,
 +      windowsHide: true,
 +      stdio: 'ignore'
 +    })
@@ -4016,8 +4040,9 @@ index 0000000000000000000000000000000000000000..4d4a3f9a0d7378aad67f3ebd2f8afe1f
 +  if (server) return
 +  const tools = mcpTools(deps)
 +  const token = randomBytes(24).toString('hex')
-+  // 지난번 임시 파일 정리
++  // 지난번 임시 파일 정리 + 업데이트 표시 지우기 (새로 켜졌으니 다리가 다시 붙어도 된다)
 +  rmSync(join(deps.userData, 'custom-mcp', 'tmp'), { recursive: true, force: true })
++  rmSync(join(deps.userData, 'custom-mcp.updating'), { force: true })
 +  server = createServer((req, res) => {
 +    const send = (status: number, body: unknown): void => {
 +      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -8404,7 +8429,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..b4a1ec648a4b64ee942fa1818e3f9148
  
  type ZipEntry = { file_path: string; name: string }
 diff --git a/src/main/updater.ts b/src/main/updater.ts
-index 66b3774989935f9fbd754b7a516f070853e003be..c6f363f99187b63fda948f1b5befddad5140b660 100644
+index 66b3774989935f9fbd754b7a516f070853e003be..c83cc7b9cd3ee9aa27b38bfd1dfc407ea827ee08 100644
 --- a/src/main/updater.ts
 +++ b/src/main/updater.ts
 @@ -8,6 +8,7 @@ import { basename, join, resolve } from 'path'
@@ -8415,7 +8440,7 @@ index 66b3774989935f9fbd754b7a516f070853e003be..c6f363f99187b63fda948f1b5befddad
  
  // electron-updater는 CJS — ESM에서 named import가 깨질 수 있어 default에서 구조분해
  const { autoUpdater } = electronUpdater
-@@ -44,10 +45,20 @@ export function setupUpdater(): void {
+@@ -44,10 +45,21 @@ export function setupUpdater(): void {
    autoUpdater.on('download-progress', (p) => {
      broadcast('update:status', { state: 'downloading', percent: Math.round(p.percent) })
    })
@@ -8427,13 +8452,14 @@ index 66b3774989935f9fbd754b7a516f070853e003be..c6f363f99187b63fda948f1b5befddad
 -    setTimeout(() => autoUpdater.quitAndInstall(), 1200)
 +    // [custom] Claude 앱이 띄운 MCP 다리(NAIS3.exe)가 실행 파일을 잡고 있으면 설치기가 덮어쓰지 못한다
 +    setTimeout(() => {
-+      stopMcpBridges()
-+      autoUpdater.quitAndInstall()
++      stopMcpBridges(app.getPath('userData'))
++      // 다리가 표시를 보고 끝날 시간(1초마다 봄)을 준다
++      setTimeout(() => autoUpdater.quitAndInstall(), 2500)
 +    }, 1200)
 +  })
 +  // [custom] 받아 둔 업데이트를 끌 때 설치하는 길도 같다
 +  app.on('before-quit', () => {
-+    if (downloaded) stopMcpBridges()
++    if (downloaded) stopMcpBridges(app.getPath('userData'))
    })
    autoUpdater.on('error', (err) => {
      broadcast('update:status', { state: 'error', message: err?.message ?? String(err) })
@@ -24831,10 +24857,10 @@ index 0000000000000000000000000000000000000000..c94c12598df1fd17a9004633ebbfe3c1
 +})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..93e7443186522cb1068081f80933a2ed4fb7396e
+index 0000000000000000000000000000000000000000..dcd4ebf59d7c57cb19624ff4dbff429c27f6c20f
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,315 @@
 +import { spawn } from 'child_process'
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { request } from 'http'
@@ -24845,6 +24871,7 @@ index 0000000000000000000000000000000000000000..93e7443186522cb1068081f80933a2ed
 +  mcpInfoPath,
 +  recordMcpReport,
 +  startMcpServer,
++  stopMcpBridges,
 +  stopMcpServer
 +} from '../src/main/custom/mcp-server'
 +import { closeDb, getDb, initDb } from '../src/main/db'
@@ -25137,6 +25164,15 @@ index 0000000000000000000000000000000000000000..93e7443186522cb1068081f80933a2ed
 +      const off = await bridge(info, [call(1, 'nais_list_presets')])
 +      expect(result(off.get(1)).isError).toBe(true)
 +      expect(result(off.get(1)).content[0].text).toMatch(/꺼져/)
++
++      // 업데이트 표시가 있으면 다리는 곧바로 끝난다 (NAIS3.exe를 잡고 있지 않게) — 새로 켜지면 표시를 지운다
++      stopMcpBridges(environment.directory)
++      expect(existsSync(join(environment.directory, 'custom-mcp.updating'))).toBe(true)
++      const quit = spawn(process.execPath, [BRIDGE, info], { stdio: ['pipe', 'pipe', 'inherit'] })
++      const code = await new Promise<number | null>((done) => quit.on('exit', done))
++      expect(code).toBe(0)
++      await start()
++      expect(existsSync(join(environment.directory, 'custom-mcp.updating'))).toBe(false)
 +    }
 +  )
 +})
