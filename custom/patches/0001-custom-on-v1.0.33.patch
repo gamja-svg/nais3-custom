@@ -3286,10 +3286,10 @@ index 0000000000000000000000000000000000000000..a9343a6830bfe02a0be811753bed8329
 +} from '../scenes/repo'
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..5bf32ef7e43b5a6018b1674d0f919f1269656174
+index 0000000000000000000000000000000000000000..4d4a3f9a0d7378aad67f3ebd2f8afe1f169076a2
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,804 @@
 +import { execFileSync } from 'child_process'
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
@@ -3305,6 +3305,16 @@ index 0000000000000000000000000000000000000000..5bf32ef7e43b5a6018b1674d0f919f12
 +import { getDb } from '../db'
 +import { isMemoryPath } from '../images/storage'
 +import { listPresets, listScenes, sceneCoverId } from '../scenes/repo'
++import { getActiveNaiAccount, getNaiAccounts, getSetting } from '../db/settings'
++import { fetchAnlasBalance } from '../nai/client'
++import {
++  displayOpusUsagePercent,
++  isOpusUsageDepleted,
++  opusUsagePurchasedPercent,
++  opusUsageRefillPercentPerDay
++} from '../../shared/anlas'
++import { readAnlasGuardSettings } from '../../shared/anlas-guard'
++import { anlasUsage } from '../nai/anlas-log'
 +import sharp from '../sharp'
 +import { markAutoCensored } from './censor'
 +import { pinCovers } from './keep-cover'
@@ -3829,6 +3839,65 @@ index 0000000000000000000000000000000000000000..5bf32ef7e43b5a6018b1674d0f919f12
 +            .filter((i) => i.state === 'failed' && i.error)
 +            .slice(-5)
 +            .map((i) => i.error)
++        })
++      }
++    },
++    {
++      name: 'nais_anlas',
++      description:
++        '생성 전에 한도를 본다 — NAI 계정마다 Anlas 잔액·구독 등급·V5 게이지(Opus: 남은 %, 바닥났는지, 하루 충전량), Anlas 합계, 오늘·7일 쓴 Anlas, NAIS3 Anlas 가드(유료 요청 막기·하루 상한과 남은 양), 동시 생성 설정(게이지가 바닥나면 Anlas로 이어 뽑는지), 한 번에 뽑을 수 있는 씬 수. 잔액 조회는 Anlas를 쓰지 않는다.',
++      inputSchema: { type: 'object', properties: {} },
++      run: async () => {
++        const active = getActiveNaiAccount()?.id ?? null
++        const accounts = await Promise.all(
++          getNaiAccounts().map(async (account) => {
++            const balance = await fetchAnlasBalance(account.token).catch(() => null)
++            const usage = balance?.tier === 'opus' ? balance.usage : undefined
++            return {
++              label: account.label,
++              ...(account.id === active ? { active: true } : {}),
++              anlas: balance?.anlas ?? null,
++              tier: balance?.tier ?? null,
++              ...(usage
++                ? {
++                    v5Gauge: {
++                      percent: displayOpusUsagePercent(usage),
++                      ...(opusUsagePurchasedPercent(usage) > 0
++                        ? { extraPercent: opusUsagePurchasedPercent(usage) }
++                        : {}),
++                      depleted: isOpusUsageDepleted(usage),
++                      refillPercentPerDay: opusUsageRefillPercentPerDay(usage)
++                    }
++                  }
++                : {})
++            }
++          })
++        )
++        const total = accounts.reduce((sum, a) => sum + (a.anlas ?? 0), 0)
++        const unknown = accounts.filter((a) => a.anlas == null).length
++        const guard = readAnlasGuardSettings(getSetting)
++        const spent = anlasUsage()
++        // parallel.ts는 ipc를 불러오므로 설정 키를 바로 읽는다 (custom/parallel.ts와 같은 키)
++        const parallel = {
++          enabled: getSetting('custom_parallel_accounts') === '1',
++          anlasFallback: getSetting('custom_parallel_anlas_fallback') === '1'
++        }
++        return text({
++          accounts,
++          total,
++          ...(unknown > 0 ? { unknown } : {}),
++          spent,
++          guard: {
++            blockPaid: guard.blockPaid,
++            ...(guard.dailyCapEnabled
++              ? {
++                  dailyCap: guard.dailyCap,
++                  dailyCapLeft: Math.max(0, guard.dailyCap - spent.today)
++                }
++              : {})
++          },
++          parallel: { enabled: parallel.enabled, anlasWhenGaugeEmpty: parallel.anlasFallback },
++          maxScenesPerGenerate: 30
 +        })
 +      }
 +    },
@@ -8603,6 +8672,116 @@ index 051132804e1e5abee3fadb5bd95a727f4e7a051b..ae2585231be530a453981360d830cc45
            itemClassName={(char) =>
              cn(
                'transition-colors hover:border-muted/60', // F2: 호버 강조
+diff --git a/src/renderer/src/components/custom-anlas-accounts.tsx b/src/renderer/src/components/custom-anlas-accounts.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f970fa819b3c5a82c8085f2034f5634f0b5a8208
+--- /dev/null
++++ b/src/renderer/src/components/custom-anlas-accounts.tsx
+@@ -0,0 +1,104 @@
++import { Coins, RefreshCw } from 'lucide-react'
++import { useCallback, useState } from 'react'
++import { displayOpusUsagePercent } from '@shared/anlas'
++import type { NaiAccountInfo } from '@shared/types'
++import { useT } from '../lib/i18n'
++import { cn } from '../lib/utils'
++import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
++
++/**
++ * [custom] 상단 Anlas 칩을 누르면 등록한 계정 전부의 Anlas·구독·V5 게이지를 한 번에 보여 준다.
++ * 열 때마다 계정마다 잔액을 새로 묻는다 (NAI 잔액 조회는 Anlas를 쓰지 않는다).
++ */
++export function AnlasAccountsChip({ balance }: { balance: number }): React.JSX.Element {
++  const t = useT()
++  const [open, setOpen] = useState(false)
++  const [accounts, setAccounts] = useState<NaiAccountInfo[] | null>(null)
++  const [loading, setLoading] = useState(false)
++
++  const load = useCallback(async () => {
++    setLoading(true)
++    try {
++      const result = await window.nais.invoke('nai:listAccounts', undefined)
++      setAccounts(result.accounts)
++    } catch {
++      setAccounts([])
++    } finally {
++      setLoading(false)
++    }
++  }, [])
++
++  const known = (accounts ?? []).filter((a) => a.anlas != null)
++  const total = known.reduce((sum, a) => sum + (a.anlas ?? 0), 0)
++
++  return (
++    <Popover
++      open={open}
++      onOpenChange={(next) => {
++        setOpen(next)
++        if (next) void load()
++      }}
++    >
++      <PopoverTrigger asChild>
++        <button
++          type="button"
++          className="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 font-mono text-[11.5px] text-muted hover:text-ink"
++          title={`${t('ui.anlasBalanceUpdatesAfterEachGeneration')} · ${t('ui.customAnlasAccountsOpen')}`}
++          aria-label={t('ui.customAnlasAccounts')}
++        >
++          <Coins size={12} className="text-anlas" />
++          {balance.toLocaleString()}
++        </button>
++      </PopoverTrigger>
++      <PopoverContent align="start" className="w-max min-w-56 max-w-[min(26rem,90vw)] p-2">
++        <div className="mb-1.5 flex items-center justify-between gap-3">
++          <span className="text-[12px] font-medium text-ink">{t('ui.customAnlasAccounts')}</span>
++          <button
++            type="button"
++            className="rounded p-1 text-muted hover:text-ink disabled:opacity-50"
++            onClick={() => void load()}
++            disabled={loading}
++            title={t('ui.customAnlasRefresh')}
++            aria-label={t('ui.customAnlasRefresh')}
++          >
++            <RefreshCw size={12} className={cn(loading && 'animate-spin')} />
++          </button>
++        </div>
++        {accounts === null ? (
++          <div className="px-1 py-2 text-[12px] text-muted">{t('ui.customAnlasLoading')}</div>
++        ) : (
++          <table className="w-full border-separate border-spacing-x-2 border-spacing-y-0.5 text-[12px]">
++            <tbody>
++              {accounts.map((a) => {
++                const gauge = a.tier === 'opus' && a.usage ? displayOpusUsagePercent(a.usage) : null
++                return (
++                  <tr key={a.id} className={cn(a.active ? 'text-ink' : 'text-muted')}>
++                    <td className="max-w-40 truncate" title={a.label}>
++                      {a.active && <span className="mr-1 text-accent-ink">●</span>}
++                      {a.label}
++                    </td>
++                    <td className="text-right font-mono">
++                      {a.anlas != null ? a.anlas.toLocaleString() : t('ui.customAnlasUnknown')}
++                    </td>
++                    <td className="text-right font-mono text-faint">
++                      {gauge != null ? `${String(gauge)}%` : (a.tier ?? '')}
++                    </td>
++                  </tr>
++                )
++              })}
++              {accounts.length > 1 && (
++                <tr className="text-ink">
++                  <td className="border-t border-line pt-1">{t('ui.customAnlasTotal')}</td>
++                  <td className="border-t border-line pt-1 text-right font-mono font-medium">
++                    {total.toLocaleString()}
++                  </td>
++                  <td className="border-t border-line pt-1" />
++                </tr>
++              )}
++            </tbody>
++          </table>
++        )}
++      </PopoverContent>
++    </Popover>
++  )
++}
 diff --git a/src/renderer/src/components/custom-auto-censor.tsx b/src/renderer/src/components/custom-auto-censor.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..20de0a4e09e6925410415caeb9d12a86ca5f4d61
@@ -15373,10 +15552,14 @@ index c18d97d42c36e14ad4959eb7d24c53e997bac312..5c899129b0df75b8c2134fd5c0801e1d
            >
              {req?.confirmLabel}
 diff --git a/src/renderer/src/components/titlebar.tsx b/src/renderer/src/components/titlebar.tsx
-index 8d8c74d59b9ad60fb60c626cc98add1055086e24..b48d8a5c676bbc95c3cf7bea447cc28289490779 100644
+index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc0896417ff6 100644
 --- a/src/renderer/src/components/titlebar.tsx
 +++ b/src/renderer/src/components/titlebar.tsx
-@@ -5,6 +5,7 @@ import {
+@@ -1,10 +1,10 @@
+ import {
+   BatteryCharging,
+-  Coins,
+   Download,
    Loader2,
    Minus,
    PanelLeft,
@@ -15384,12 +15567,13 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..b48d8a5c676bbc95c3cf7bea447cc282
    PanelRight,
    Settings,
    Square,
-@@ -29,6 +30,8 @@ import { inpaintingModelFor, modelCapabilities } from '@shared/nai-models'
+@@ -29,6 +29,9 @@ import { inpaintingModelFor, modelCapabilities } from '@shared/nai-models'
  import { sentReferenceCount } from '@shared/precise-reference'
  import { snapNaiResolution } from '@shared/nai-resolution'
  import { PageNav } from './page-nav'
 +import { useClaudePanelStore } from '../stores/custom-claude-panel-store'
 +import { AutoGenToggle } from './custom-autogen-toggle'
++import { AnlasAccountsChip } from './custom-anlas-accounts'
  import { ThemeToggle } from './theme-toggle'
  
  const isMac = typeof navigator !== 'undefined' && navigator.platform.toLowerCase().includes('mac')
@@ -15402,7 +15586,23 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..b48d8a5c676bbc95c3cf7bea447cc282
    balance,
    cost
  }: {
-@@ -108,7 +111,7 @@ function AnlasChips({
+@@ -89,13 +92,8 @@ function AnlasChips({
+   if (balance === null) return null
+   return (
+     <div className="no-drag mx-1 flex items-center gap-1">
+-      <span
+-        className="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 font-mono text-[11.5px] text-muted"
+-        title={t('ui.anlasBalanceUpdatesAfterEachGeneration')}
+-      >
+-        <Coins size={12} className="text-anlas" />
+-        {balance.toLocaleString()}
+-      </span>
++      {/* [custom] 누르면 계정별 Anlas */}
++      <AnlasAccountsChip balance={balance} />
+       {cost > 0 && (
+         <span
+           className="rounded-md bg-danger px-2 py-0.5 font-mono text-[11.5px] font-medium text-on-danger"
+@@ -108,7 +106,7 @@ function AnlasChips({
    )
  }
  
@@ -15411,7 +15611,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..b48d8a5c676bbc95c3cf7bea447cc282
    const t = useT()
    const usage = useGenerationStore((s) => s.opusUsage)
    const subscriptionTier = useGenerationStore((s) => s.subscriptionTier)
-@@ -231,6 +234,18 @@ function PanelToggle({ side }: { side: 'left' | 'right' }): React.JSX.Element {
+@@ -231,6 +229,18 @@ function PanelToggle({ side }: { side: 'left' | 'right' }): React.JSX.Element {
    )
  }
  
@@ -15430,7 +15630,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..b48d8a5c676bbc95c3cf7bea447cc282
  /** 개발 서버로 띄운 창임을 표시 (배포 빌드엔 없음) */
  function DevBadge(): React.JSX.Element | null {
    if (!import.meta.env.DEV) return null
-@@ -378,6 +393,8 @@ export function Titlebar(): React.JSX.Element {
+@@ -378,6 +388,8 @@ export function Titlebar(): React.JSX.Element {
        {isMac && <OpusUsageChip />}
        {isMac && <AnlasChips balance={anlasBalance} cost={anlasCost} />}
  
@@ -20249,7 +20449,7 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b3278741fd6 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..3e5115f2a33fac5168c71b4a50dfdab115b9979c 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
 @@ -104,6 +104,11 @@ export const EN = {
@@ -20264,7 +20464,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
    'ui.finishPositionEditing': 'Done',
    'ui.positionGridCount': 'Number of {0}',
    'ui.decreaseBatchCount': 'Decrease batch count',
-@@ -180,6 +185,329 @@ export const EN = {
+@@ -180,6 +185,335 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -20392,6 +20592,12 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
 +    'Unknown request ("action" must be "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor", "contactSheet", "clearChanged" or "setCover")',
 +  'ui.customRequestNoPreset': 'The request names no preset',
 +  'ui.customRequestNoScenes': 'The request has no scene list',
++  'ui.customAnlasAccounts': 'Anlas by account',
++  'ui.customAnlasAccountsOpen': 'click for every account',
++  'ui.customAnlasRefresh': 'Refresh',
++  'ui.customAnlasLoading': 'Loading…',
++  'ui.customAnlasUnknown': 'Unavailable',
++  'ui.customAnlasTotal': 'Total',
 +  'ui.customRequestScenesCopiedValue': 'Copied {1} scenes to {0} ({2} images)',
 +  'ui.customRequestPushedBackValue':
 +    '{0}: put the cover of {1} scenes back into their original scenes',
@@ -20594,7 +20800,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +647,7 @@ export const EN = {
+@@ -319,6 +653,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -20602,7 +20808,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
    'ui.anlasPaidReasonCharacterReference': 'character reference',
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
-@@ -423,6 +752,11 @@ export const EN = {
+@@ -423,6 +758,11 @@ export const EN = {
    'ui.referenceTypeOutfit': 'Outfit',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': 'Prefer same outfit',
@@ -20614,7 +20820,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
    'ui.outfitReferenceUnsupported':
      "This model doesn't support Outfit references, so this one is skipped when generating.",
    'ui.encodesOnGenerate2AnlasCachedAfterward': 'Encodes on generate (2 Anlas, cached afterward)',
-@@ -676,6 +1010,8 @@ export const EN = {
+@@ -676,6 +1016,8 @@ export const EN = {
    'ui.directorAnalyze': 'Analyze',
    'ui.directorSelectTool': 'Pick a tool (double-click to run it right away)',
    'ui.directorOpenImageFirst': 'Open an image first',
@@ -20623,7 +20829,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
    'ui.directorInstantRun': 'Run director tools instantly',
    'ui.directorInstantRunHint':
      'A single click runs the tool (off: pick a tool, then press the button)',
-@@ -994,5 +1330,6 @@ export const EN = {
+@@ -994,5 +1336,6 @@ export const EN = {
    'ui.onboardingPromptSingleHint': 'All tags in one place.',
    'ui.onboardingPromptSplit': 'Three boxes',
    'ui.onboardingPromptSplitHint': 'Keep your usual tags fixed and edit only what changes.',
@@ -20632,7 +20838,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..be09ae184808ad05a89e4f0021cf6b32
 +  'ui.shortcutAlreadyInUse': 'Shortcut already assigned to "{0}"'
  } as const satisfies MessageCatalog
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb9bcf3d20 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..dda57ff57e0e6c621261fa9ab025af90e33ea55f 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
 @@ -102,6 +102,11 @@ export const KO = {
@@ -20647,7 +20853,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
    'ui.finishPositionEditing': '위치 편집 완료',
    'ui.positionGridCount': '{0} 개수',
    'ui.decreaseBatchCount': '배치 수 감소',
-@@ -178,6 +183,318 @@ export const KO = {
+@@ -178,6 +183,324 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -20771,6 +20977,12 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
 +    '알 수 없는 요청입니다 ("action"은 "exportTopSet", "autoGenerate", "fragments", "sortScenes", "deleteScenes", "renameScenes", "censorModel", "autoCensor", "contactSheet", "clearChanged", "setCover" 중 하나)',
 +  'ui.customRequestNoPreset': '요청에 프리셋 이름이 없습니다',
 +  'ui.customRequestNoScenes': '요청에 씬 목록이 없습니다',
++  'ui.customAnlasAccounts': '계정별 Anlas',
++  'ui.customAnlasAccountsOpen': '누르면 계정별 Anlas',
++  'ui.customAnlasRefresh': '새로고침',
++  'ui.customAnlasLoading': '불러오는 중…',
++  'ui.customAnlasUnknown': '확인 실패',
++  'ui.customAnlasTotal': '합계',
 +  'ui.customRequestScenesCopiedValue': '{0}에 씬 {1}개를 복사했습니다 (그림 {2}장)',
 +  'ui.customRequestPushedBackValue': '{0}: 씬 {1}개의 대표 그림을 원래 씬에 넣었습니다',
 +  'ui.customRequestCoverNotFoundValue': '씬 {0}에 그림 {1}이 없습니다',
@@ -20966,7 +21178,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +630,7 @@ export const KO = {
+@@ -313,6 +636,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -20974,7 +21186,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
    'ui.anlasPaidReasonCharacterReference': '캐릭터 레퍼런스',
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
-@@ -415,6 +733,11 @@ export const KO = {
+@@ -415,6 +739,11 @@ export const KO = {
    'ui.referenceTypeOutfit': '의상',
    'ui.referenceTypeDelta': '델타',
    'ui.preferSameOutfit': '같은 의상 우선',
@@ -20986,7 +21198,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
    'ui.outfitReferenceUnsupported': '이 모델은 의상 레퍼런스를 지원하지 않아 생성 시 빠집니다.',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '생성 시 인코딩 (2 Anlas, 이후 캐시)',
    'ui.metadataVibeValue': '메타데이터 바이브 {0}',
-@@ -664,6 +987,7 @@ export const KO = {
+@@ -664,6 +993,7 @@ export const KO = {
    'ui.directorAnalyze': '분석하기',
    'ui.directorSelectTool': '툴을 골라 주세요 (더블클릭하면 바로 실행)',
    'ui.directorOpenImageFirst': '먼저 이미지를 열어 주세요',
@@ -20994,7 +21206,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
    'ui.directorInstantRun': '디렉터 툴 즉시 실행',
    'ui.directorInstantRunHint': '툴을 한 번 클릭하면 바로 실행 (끄면 고른 뒤 버튼으로 실행)',
    'ui.back': '뒤로',
-@@ -973,7 +1297,8 @@ export const KO = {
+@@ -973,7 +1303,8 @@ export const KO = {
    'ui.onboardingPromptSingleHint': '모든 태그를 한곳에 씁니다.',
    'ui.onboardingPromptSplit': '세 칸',
    'ui.onboardingPromptSplitHint': '자주 쓰는 태그는 고정해 두고 바꿀 부분만 고칩니다.',
@@ -21005,7 +21217,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..29a6e8b9a031f7405234a67e13db4fcb
  
  export type MessageId = keyof typeof KO
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e03406d9d544 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..ff3522a7f433ed3954e80862dae0659c5465e813 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
 @@ -101,6 +101,11 @@ export const ZH_CN = {
@@ -21020,7 +21232,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
    'ui.finishPositionEditing': '完成位置编辑',
    'ui.positionGridCount': '{0}数',
    'ui.decreaseBatchCount': '减少批次数量',
-@@ -176,6 +181,307 @@ export const ZH_CN = {
+@@ -176,6 +181,313 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -21142,6 +21354,12 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
 +    '未知请求（"action" 只能是 "exportTopSet"、"autoGenerate"、"fragments"、"sortScenes"、"deleteScenes"、"renameScenes"、"censorModel"、"autoCensor"、"contactSheet"、"clearChanged" 或 "setCover"）',
 +  'ui.customRequestNoPreset': '请求中没有预设名称',
 +  'ui.customRequestNoScenes': '请求中没有场景列表',
++  'ui.customAnlasAccounts': '各账号 Anlas',
++  'ui.customAnlasAccountsOpen': '点击查看各账号',
++  'ui.customAnlasRefresh': '刷新',
++  'ui.customAnlasLoading': '加载中…',
++  'ui.customAnlasUnknown': '获取失败',
++  'ui.customAnlasTotal': '合计',
 +  'ui.customRequestScenesCopiedValue': '已将 {1} 个场景复制到 {0}（{2} 张图片）',
 +  'ui.customRequestPushedBackValue': '{0}：已将 {1} 个场景的封面图放回原场景',
 +  'ui.customRequestCoverNotFoundValue': '场景 {0} 中没有图片 {1}',
@@ -21328,7 +21546,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +616,7 @@ export const ZH_CN = {
+@@ -310,6 +622,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -21336,7 +21554,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
    'ui.anlasPaidReasonCharacterReference': '角色参考',
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
-@@ -412,6 +719,11 @@ export const ZH_CN = {
+@@ -412,6 +725,11 @@ export const ZH_CN = {
    'ui.referenceTypeOutfit': '服装',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': '优先相同服装',
@@ -21348,7 +21566,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
    'ui.outfitReferenceUnsupported': '此模型不支持服装参考，生成时将跳过此参考。',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '生成时编码（2 Anlas，之后缓存）',
    'ui.metadataVibeValue': '元数据氛围传递 {0}',
-@@ -656,6 +968,7 @@ export const ZH_CN = {
+@@ -656,6 +974,7 @@ export const ZH_CN = {
    'ui.directorAnalyze': '分析',
    'ui.directorSelectTool': '请选择工具（双击可直接执行）',
    'ui.directorOpenImageFirst': '请先打开图片',
@@ -21356,7 +21574,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..b485c86f84684bf5c78a439c1741e034
    'ui.directorInstantRun': '导演工具即时执行',
    'ui.directorInstantRunHint': '单击工具即直接执行（关闭时选择后点击按钮执行）',
    'ui.back': '后退',
-@@ -958,5 +1271,6 @@ export const ZH_CN = {
+@@ -958,5 +1277,6 @@ export const ZH_CN = {
    'ui.onboardingPromptSingleHint': '所有标签写在一处。',
    'ui.onboardingPromptSplit': '三个框',
    'ui.onboardingPromptSplitHint': '常用标签固定下来，只改需要变化的部分。',
@@ -22156,6 +22374,90 @@ index 6a3e7b02f9a32f0785eb93b8f9a0cc77a0566234..05dd2aa13da130d46a138080183c9ae5
 +    expect(sceneSummary()).toEqual(before)
 +  })
  })
+diff --git a/tests/custom-anlas-accounts.test.ts b/tests/custom-anlas-accounts.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd777f01365be1b84445bc8474c692b5e96cba01
+--- /dev/null
++++ b/tests/custom-anlas-accounts.test.ts
+@@ -0,0 +1,78 @@
++// @vitest-environment happy-dom
++import { act, createElement as h } from 'react'
++import { createRoot, type Root } from 'react-dom/client'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import type { NaisApi } from '../src/preload/index'
++import type { NaiAccountInfo } from '../src/shared/types'
++import { AnlasAccountsChip } from '../src/renderer/src/components/custom-anlas-accounts'
++import { useLanguageStore } from '../src/renderer/src/lib/i18n'
++
++// [custom] 상단 Anlas 칩 → 계정별 Anlas 한눈에
++
++const account = (id: string, extra: Partial<NaiAccountInfo>): NaiAccountInfo => ({
++  id,
++  label: id,
++  prefix: 'pst-',
++  suffix: 'abcd',
++  length: 64,
++  active: false,
++  tier: 'opus',
++  anlas: 0,
++  ...extra
++})
++
++describe('custom: Anlas by account', () => {
++  let root: Root
++  let container: HTMLDivElement
++  let calls: number
++
++  beforeEach(() => {
++    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
++    calls = 0
++    window.nais = {
++      invoke: vi.fn(async (channel: string) => {
++        if (channel !== 'nai:listAccounts') return {}
++        calls++
++        return {
++          accounts: [
++            account('계정 1', { active: true, anlas: 6777 }),
++            account('계정 2', { anlas: 1200, tier: 'scroll' }),
++            account('계정 3', { anlas: null, tier: null })
++          ],
++          activeId: '계정 1',
++          locked: false,
++          lockReason: null,
++          plaintextStorage: false
++        }
++      }),
++      on: () => () => {}
++    } as unknown as NaisApi
++    useLanguageStore.setState({ lang: 'ko' })
++    container = document.createElement('div')
++    document.body.appendChild(container)
++    root = createRoot(container)
++  })
++
++  afterEach(() => {
++    act(() => root.unmount())
++    container.remove()
++    document.body.innerHTML = ''
++  })
++
++  it('lists every account with its Anlas and the total when opened', async () => {
++    act(() => root.render(h(AnlasAccountsChip, { balance: 6777 })))
++    const chip = container.querySelector('button')!
++    expect(chip.textContent).toContain('6,777')
++    expect(calls).toBe(0) // 열기 전에는 묻지 않는다
++    await act(async () => {
++      chip.click()
++    })
++    const text = document.body.textContent ?? ''
++    expect(calls).toBe(1)
++    expect(text).toContain('계정별 Anlas')
++    expect(text).toContain('1,200')
++    expect(text).toContain('확인 실패')
++    expect(text).toContain('합계')
++    expect(text).toContain('7,977')
++  })
++})
 diff --git a/tests/custom-auto-censor-filter.test.ts b/tests/custom-auto-censor-filter.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..23a92625e6f81f53e3b256483a5b646132021213
@@ -24529,10 +24831,10 @@ index 0000000000000000000000000000000000000000..c94c12598df1fd17a9004633ebbfe3c1
 +})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf7f0dbb3d82ab87a96608b4c6026816eb9c63f8
+index 0000000000000000000000000000000000000000..93e7443186522cb1068081f80933a2ed4fb7396e
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,305 @@
 +import { spawn } from 'child_process'
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { request } from 'http'
@@ -24670,6 +24972,7 @@ index 0000000000000000000000000000000000000000..bf7f0dbb3d82ab87a96608b4c6026816
 +          'nais_generate',
 +          'nais_generation_status',
 +          'nais_queue_status',
++          'nais_anlas',
 +          'nais_copy_scenes',
 +          'nais_push_back',
 +          'nais_request'
@@ -24787,8 +25090,18 @@ index 0000000000000000000000000000000000000000..bf7f0dbb3d82ab87a96608b4c6026816
 +          preset: '주루마블_한서진_N1_1',
 +          scenes: ['195'],
 +          keepCover: true
-+        })
++        }),
++        call(5, 'nais_anlas', {})
 +      ])
++      // 계정이 없는 시험 DB — 빈 목록과 합계 0
++      expect(json(answers.get(5))).toMatchObject({
++        accounts: [],
++        total: 0,
++        spent: { today: 0, week: 0 },
++        guard: { blockPaid: false },
++        parallel: { enabled: false, anlasWhenGaugeEmpty: false },
++        maxScenesPerGenerate: 30
++      })
 +      expect(json(answers.get(1)).copied).toMatchObject({
 +        created: true,
 +        scenes: [{ to: '한서진_N1_1_195', images: 1 }]
