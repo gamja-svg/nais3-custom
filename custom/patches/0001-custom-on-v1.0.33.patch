@@ -3520,10 +3520,10 @@ index 0000000000000000000000000000000000000000..4893cf1d4f6346ee57b33ab986dd5493
 +}
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..19edca643c37aa026224e7f17cf6b4f37d147e4b
+index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae7f0f63cc
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,969 @@
+@@ -0,0 +1,992 @@
 +import { execFileSync } from 'child_process'
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
@@ -3774,6 +3774,9 @@ index 0000000000000000000000000000000000000000..19edca643c37aa026224e7f17cf6b4f3
 +/** MCP로 맡긴 생성의 결과 (렌더러가 감시 폴더 결과처럼 알려 준다) */
 +const reports = new Map<string, WatchGenerationReport & { updatedAt: string }>()
 +export const MCP_JOB_PREFIX = 'mcp:'
++/** [custom] nais_generation_status wait — 다리의 요청 한도(10분)보다 짧게 */
++const MAX_WAIT_SECONDS = 540
++const WAIT_POLL_MS = 1000
 +
 +/** 렌더러가 보낸 생성 결과를 받아 둔다 — `mcp:`로 시작하는 파일 이름만 */
 +export function recordMcpReport(file: string, report: WatchGenerationReport): boolean {
@@ -4194,17 +4197,37 @@ index 0000000000000000000000000000000000000000..19edca643c37aa026224e7f17cf6b4f3
 +    {
 +      name: 'nais_generation_status',
 +      description:
-+        'nais_generate·nais_import_scenes(generate)로 맡긴 생성의 진행 — done, 씬별 state(generated/failed/blocked/cancelled), image, reason.',
++        'nais_generate·nais_import_scenes(generate)로 맡긴 생성의 진행 — done, 씬별 state(generated/failed/blocked/cancelled), image, reason. wait: true면 끝날 때까지(최대 timeoutSeconds, 기본 300·최대 540초) 기다렸다 답한다.',
 +      inputSchema: {
 +        type: 'object',
-+        properties: { job: { type: 'string' } },
++        properties: {
++          job: { type: 'string' },
++          wait: { type: 'boolean', description: '끝날 때까지 기다렸다 답하기 (기본 false)' },
++          timeoutSeconds: {
++            type: 'number',
++            description:
++              'wait일 때 최대 기다리는 초 (기본 300, 최대 540). 넘으면 timedOut: true로 지금 상태를 돌려준다'
++          }
++        },
 +        required: ['job']
 +      },
-+      run: (args) => {
-+        const report = reports.get(str(args.job))
-+        return report
-+          ? text(report)
-+          : fail(`job을 찾을 수 없습니다 (NAIS3를 다시 켰다면 사라짐): ${str(args.job)}`)
++      run: async (args) => {
++        const job = str(args.job)
++        if (!reports.has(job))
++          return fail(`job을 찾을 수 없습니다 (NAIS3를 다시 켰다면 사라짐): ${job}`)
++        if (args.wait !== true) return text(reports.get(job)!)
++        const limit =
++          Math.max(1, Math.min(MAX_WAIT_SECONDS, Number(args.timeoutSeconds) || 300)) * 1000
++        const started = Date.now()
++        for (;;) {
++          const report = reports.get(job)
++          if (!report) return fail(`job이 사라졌습니다: ${job}`)
++          const waited = Math.round((Date.now() - started) / 1000)
++          if (report.done) return text({ ...report, waitedSeconds: waited })
++          if (Date.now() - started >= limit)
++            return text({ ...report, waitedSeconds: waited, timedOut: true })
++          await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
++        }
 +      }
 +    },
 +    {
@@ -4348,7 +4371,7 @@ index 0000000000000000000000000000000000000000..19edca643c37aa026224e7f17cf6b4f3
 +    {
 +      name: 'nais_request',
 +      description:
-+        '감시 폴더 요청 파일과 같은 일을 바로 한다. body = 요청 JSON 그대로 (action: autoGenerate · exportTopSet(byOrigin) · contactSheet · clearChanged · setCover · clearFavorites · copyScenes · pushBackToOrigin · deleteScenes · clearPreviews · renameScenes · sortScenes · fragments · autoCensor · censorModel). 결과 파일 내용을 돌려준다. autoCensor·censorModel·deleteScenes·clearPreviews는 관리자가 시켰을 때만.',
++        '감시 폴더 요청 파일과 같은 일을 바로 한다. body = 요청 JSON 그대로 (action: autoGenerate · exportTopSet(byOrigin·changedSince) · contactSheet · clearChanged · setCover · clearFavorites · copyScenes · pushBackToOrigin · deleteScenes · clearPreviews · renameScenes · sortScenes · fragments · autoCensor · censorModel). 결과 파일 내용을 돌려준다. autoCensor·censorModel·deleteScenes·clearPreviews는 관리자가 시켰을 때만.',
 +      inputSchema: {
 +        type: 'object',
 +        properties: { body: { type: 'object', description: '요청 JSON ({ "action": ..., ... })' } },
@@ -5789,10 +5812,10 @@ index 0000000000000000000000000000000000000000..bf96f89514d5cb17f3b53d44f80c2a0a
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3fbdb32be
+index 0000000000000000000000000000000000000000..85d91bb32db31391de20a9836dd8472a639749e3
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,614 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 +import { cpus } from 'os'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
@@ -5802,7 +5825,13 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +import { getSetting, setSetting } from '../db/settings'
 +import { t } from '../i18n'
 +import { getMemoryImage, isMemoryPath } from '../images/storage'
-+import { getPresetName, listPresets, listScenes, sortPresetScenesByNumber } from '../scenes/repo'
++import {
++  coverChangedAt,
++  getPresetName,
++  listPresets,
++  listScenes,
++  sortPresetScenesByNumber
++} from '../scenes/repo'
 +import { parseFragmentRequest, runFragmentRequest } from './fragment-request'
 +import { runSceneRequest } from './scene-request'
 +import { runCensorRequest } from './censor-request'
@@ -5892,6 +5921,7 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +  pending: boolean
 +  /** [custom] 씬 이름·확인 전 자동칠 */
 +  scene: string
++  sceneId: number
 +  auto: boolean
 +}
 +
@@ -5942,6 +5972,7 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +      convert,
 +      pending: scene.pending === true,
 +      scene: scene.name,
++      sceneId: scene.id,
 +      auto: scene.autoCensor === true
 +    })
 +  }
@@ -6037,6 +6068,11 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +  format?: TopSetFormat
 +  /** [custom] 복사본 씬을 `<원래 프리셋>/<원래 씬>`으로 나눠 받는다 */
 +  byOrigin?: boolean
++  /**
++   * [custom] 이 시각(ms) 뒤에 대표 그림이 바뀐 씬만 받는다 — 대표 그림 파일이 그 뒤에 쓰였거나(새로 뽑음·검열)
++   * 그 뒤에 대표를 바꿨거나(setCover 등), 받을 자리에 파일이 없으면 받는다. 나머지는 notChanged로 센다.
++   */
++  changedSince?: number
 +}
 +
 +async function trashItem(path: string): Promise<void> {
@@ -6048,7 +6084,7 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +export async function exportTopSet(
 +  presetId: number,
 +  dest: string,
-+  { trash = trashItem, format = getTopSetFormat(), byOrigin = false }: TopSetDeps = {}
++  { trash = trashItem, format = getTopSetFormat(), byOrigin = false, changedSince }: TopSetDeps = {}
 +): Promise<TopSetResult> {
 +  const started = Date.now()
 +  const presetName = getPresetName(presetId)
@@ -6125,11 +6161,31 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +      result.failed++
 +    }
 +  }
++  // [custom] changedSince — 그 뒤에 대표가 바뀐 씬만 (받을 자리에 없으면 받는다)
++  let todo = files
++  if (changedSince !== undefined) {
++    const pinned = coverChangedAt(files.map((f) => f.sceneId))
++    todo = files.filter((f) => {
++      if (isMemoryPath(f.source)) return true
++      if ((pinned.get(f.sceneId) ?? 0) >= changedSince) return true
++      try {
++        if (statSync(f.source).mtimeMs >= changedSince) return true
++      } catch {
++        return true // 원본을 못 읽으면 아래에서 실패로 센다
++      }
++      try {
++        return !statSync(join(dest, f.name)).isFile()
++      } catch {
++        return true
++      }
++    })
++    result.notChanged = files.length - todo.length
++  }
 +  let next = 0
 +  const worker = async (): Promise<void> => {
-+    while (next < files.length) await one(files[next++])
++    while (next < todo.length) await one(todo[next++])
 +  }
-+  await Promise.all(Array.from({ length: Math.min(EXPORT_JOBS, files.length) }, worker))
++  await Promise.all(Array.from({ length: Math.min(EXPORT_JOBS, todo.length) }, worker))
 +  result.seconds = Math.round((Date.now() - started) / 100) / 10
 +  return result
 +}
@@ -6152,6 +6208,8 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +  format: TopSetFormat | null
 +  /** [custom] 원래 자리 기준으로 나눠 받기 */
 +  byOrigin: boolean
++  /** [custom] 이 시각(ms) 뒤에 대표가 바뀐 씬만 */
++  changedSince: number | null
 +}
 +
 +/** 요청 파일을 JSON 객체로 읽는다 — 읽을 수 없으면 알림 문구 */
@@ -6195,13 +6253,20 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +    .filter((n): n is string => typeof n === 'string' && n.trim() !== '')
 +    .map((n) => n.trim())
 +  if (names.length === 0) return t('ui.customRequestNoPreset')
-+  return {
++  const request: TopSetRequest = {
 +    presets: [...new Set(names)],
 +    to: typeof body.to === 'string' && body.to.trim() ? body.to.trim() : null,
 +    subfolders: typeof body.subfolders === 'boolean' ? body.subfolders : null,
 +    format: body.format === 'webp' || body.format === 'original' ? body.format : null,
-+    byOrigin: body.byOrigin === true
++    byOrigin: body.byOrigin === true,
++    changedSince: null
 +  }
++  if (body.changedSince !== undefined) {
++    const at = typeof body.changedSince === 'string' ? Date.parse(body.changedSince) : NaN
++    if (Number.isNaN(at)) return t('ui.customTopSetBadChangedSinceValue', String(body.changedSince))
++    request.changedSince = at
++  }
++  return request
 +}
 +
 +const norm = (s: string): string => s.normalize('NFC').trim().toLowerCase()
@@ -6333,7 +6398,8 @@ index 0000000000000000000000000000000000000000..bec83ed40058e002f9baa284f981c0f3
 +          await exportTopSet(preset.id, dest, {
 +            ...deps,
 +            ...(request.format ? { format: request.format } : {}),
-+            ...(request.byOrigin ? { byOrigin: true } : {})
++            ...(request.byOrigin ? { byOrigin: true } : {}),
++            ...(request.changedSince !== null ? { changedSince: request.changedSince } : {})
 +          })
 +        )
 +      } catch (e) {
@@ -8013,7 +8079,7 @@ index 685712934883de4fc80ec31f65be1587d4b8be3e..124e12519e16e27c314c8e2f1684412c
    }
  
 diff --git a/src/main/scenes/repo.ts b/src/main/scenes/repo.ts
-index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962eae271d2 100644
+index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..900b1dc4d5c5363e84e6a9dad334702ba11d7590 100644
 --- a/src/main/scenes/repo.ts
 +++ b/src/main/scenes/repo.ts
 @@ -1,3 +1,6 @@
@@ -8057,7 +8123,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
  }
  
  /** 출연별 예약 내역 파싱 (키 '' = 사이드바) */
-@@ -84,10 +98,532 @@ function toScene(
+@@ -84,10 +98,571 @@ function toScene(
      thumbnailUrl: storedThumbnailUrl('image', r.thumb_id, r.thumb_created_at, r.thumb_size),
      thumbnailPath: r.thumb_path ?? '',
      imageCount: r.image_count,
@@ -8133,6 +8199,13 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
 +         scene_id INTEGER PRIMARY KEY,
 +         image_id INTEGER NOT NULL,
 +         sticky INTEGER NOT NULL DEFAULT 0
++       )`
++    )
++    // 대표 고정을 바꾼 시각(ms) — exportTopSet changedSince가 옛 그림으로 대표를 바꾼 씬도 찾게
++    db.exec(
++      `CREATE TABLE IF NOT EXISTS custom_cover_changed (
++         scene_id INTEGER PRIMARY KEY,
++         at INTEGER NOT NULL
 +       )`
 +    )
 +    if (!coverTableExisted) {
@@ -8333,6 +8406,28 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
 +       ON CONFLICT(scene_id) DO UPDATE SET image_id = excluded.image_id, sticky = excluded.sticky`
 +    )
 +    .run(sceneId, imageId, sticky ? 1 : 0)
++  touchCoverChanged([sceneId])
++}
++
++/** [custom] 대표 고정을 바꿨다고 적는다 (시각 ms) */
++export function touchCoverChanged(sceneIds: number[], at = Date.now()): void {
++  if (sceneIds.length === 0) return
++  const stmt = marksDb().prepare(
++    'INSERT INTO custom_cover_changed (scene_id, at) VALUES (?, ?) ON CONFLICT(scene_id) DO UPDATE SET at = excluded.at'
++  )
++  for (const id of new Set(sceneIds)) stmt.run(id, at)
++}
++
++/** [custom] 대표 고정을 마지막으로 바꾼 시각(ms) — 바꾼 적 없으면 없음 */
++export function coverChangedAt(sceneIds: number[]): Map<number, number> {
++  const out = new Map<number, number>()
++  if (sceneIds.length === 0) return out
++  const get = marksDb().prepare('SELECT at FROM custom_cover_changed WHERE scene_id = ?')
++  for (const id of sceneIds) {
++    const row = get.get(id) as { at: number } | undefined
++    if (row) out.set(id, row.at)
++  }
++  return out
 +}
 +
 +/** 씬 대표 고정을 푼다 → 가장 최근 그림이 대표. 고정이 있던 씬 id를 돌려준다 */
@@ -8348,14 +8443,23 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
 +      out.push(id)
 +    }
 +  })()
++  touchCoverChanged(out)
 +  return out
 +}
 +
 +/** 고정한 그림을 다른 그림으로 옮긴다 (검열본을 만들면 원본 대신 검열본이 대표로) */
 +export function moveCoverPin(fromImageId: number, toImageId: number): void {
-+  marksDb()
-+    .prepare('UPDATE custom_scene_cover SET image_id = ? WHERE image_id = ?')
-+    .run(toImageId, fromImageId)
++  const db = marksDb()
++  const scenes = (
++    db.prepare('SELECT scene_id FROM custom_scene_cover WHERE image_id = ?').all(fromImageId) as {
++      scene_id: number
++    }[]
++  ).map((r) => r.scene_id)
++  db.prepare('UPDATE custom_scene_cover SET image_id = ? WHERE image_id = ?').run(
++    toImageId,
++    fromImageId
++  )
++  touchCoverChanged(scenes)
 +}
 +
 +/** 씬에 새로 뽑은 그림을 저장하기 직전 — 대표 고정을 풀어 새 그림이 대표가 되게 한다 */
@@ -8569,6 +8673,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
 +  db.prepare(`DELETE FROM custom_scene_marks WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_origin WHERE scene_id IN (${list})`).run(...ids)
 +  db.prepare(`DELETE FROM custom_scene_cover WHERE scene_id IN (${list})`).run(...ids)
++  db.prepare(`DELETE FROM custom_cover_changed WHERE scene_id IN (${list})`).run(...ids)
 +})
 +
 +/** '변경 후 미생성' 표시를 수동으로 끈다. 다음 내용 변경 때 다시 켜진다. */
@@ -8591,7 +8696,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
  // ── 프리셋 ──────────────────────────────────────────────
  export function listPresets(): ScenePreset[] {
    const rows = getDb()
-@@ -155,26 +691,32 @@ export function deletePreset(id: number): void {
+@@ -155,26 +730,32 @@ export function deletePreset(id: number): void {
  
  // ── 씬 ──────────────────────────────────────────────────
  /** 프리셋별 목록 (썸네일은 씬당 1장만 조인 — 수만 장이어도 가벼움) */
@@ -8632,7 +8737,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
      image_count: number
      thumb_id: number | null
      thumb_created_at: string | null
-@@ -185,6 +727,23 @@ export function listScenes(presetId: number): Scene[] {
+@@ -185,6 +766,23 @@ export function listScenes(presetId: number): Scene[] {
    return rows.map(toScene)
  }
  
@@ -8656,7 +8761,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
  /** 씬 프리셋 순서 변경 */
  export function reorderPresets(ids: number[]): void {
    const db = getDb()
-@@ -202,10 +761,18 @@ export function getPresetName(id: number): string | null {
+@@ -202,10 +800,18 @@ export function getPresetName(id: number): string | null {
  }
  
  export function getScene(id: number): Scene | null {
@@ -8677,7 +8782,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
         FROM gen_scenes WHERE id = ?`
      )
      .get(id, id) as (Row & { image_count: number }) | undefined
-@@ -273,14 +840,53 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
+@@ -273,14 +879,53 @@ export function updateScene(id: number, patch: Record<string, unknown>): void {
      values.push(patch[key])
    }
    if (sets.length === 0) return
@@ -8731,7 +8836,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
    sceneEvents.emit('deleted', [id])
  }
  
-@@ -584,12 +1190,45 @@ export function deleteImage(id: number, deleteFile: boolean): void {
+@@ -584,12 +1229,45 @@ export function deleteImage(id: number, deleteFile: boolean): void {
  }
  
  // ── JSON / ZIP ──────────────────────────────────────────
@@ -8780,7 +8885,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
    const result = await showSaveDialog(win, {
      title: t('ui.exportScenes'),
-@@ -597,14 +1236,8 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
+@@ -597,14 +1275,8 @@ export async function exportScenesJson(presetId: number): Promise<boolean> {
      filters: [{ name: 'JSON', extensions: ['json'] }]
    })
    if (result.canceled || !result.filePath) return false
@@ -8797,7 +8902,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
    return true
  }
  
-@@ -620,6 +1253,99 @@ export async function importScenesJson(
+@@ -620,6 +1292,99 @@ export async function importScenesJson(
    if (result.canceled || result.filePaths.length === 0) return { count: 0, canceled: true }
    const scenes = parseSceneImport(readFileSync(result.filePaths[0], 'utf-8'))
    if (!scenes) return { count: 0, unrecognized: true }
@@ -8897,7 +9002,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..e6551e14579ebb9d87324e44a5072962
    const db = getDb()
    const max = db
      .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM gen_scenes WHERE preset_id = ?')
-@@ -628,20 +1354,132 @@ export async function importScenesJson(
+@@ -628,20 +1393,132 @@ export async function importScenesJson(
    const stmt = db.prepare(
      'INSERT INTO gen_scenes (preset_id, name, prompt, negative_prompt, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)'
    )
@@ -22134,7 +22239,7 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7caea86297 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072f1acb6e1 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
 @@ -104,6 +104,11 @@ export const EN = {
@@ -22149,7 +22254,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
    'ui.finishPositionEditing': 'Done',
    'ui.positionGridCount': 'Number of {0}',
    'ui.decreaseBatchCount': 'Decrease batch count',
-@@ -180,6 +185,363 @@ export const EN = {
+@@ -180,6 +185,364 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -22445,6 +22550,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
 +  'ui.customAutoCensorChangeModel': 'Change model file',
 +  'ui.customAutoCensorTagsValue': 'Target tags: {0}',
 +  'ui.customAutoCensorChangeTags': 'Change target tags',
++  'ui.customTopSetBadChangedSinceValue': 'Cannot read the changedSince time: {0}',
 +  'ui.customCensorBlobNone': 'No paint to erase here — click on a painted area',
 +  'ui.customScenePreview': 'Preview',
 +  'ui.customScenePreviewHint':
@@ -22513,7 +22619,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +681,7 @@ export const EN = {
+@@ -319,6 +682,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -22521,7 +22627,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
    'ui.anlasPaidReasonCharacterReference': 'character reference',
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
-@@ -423,6 +786,11 @@ export const EN = {
+@@ -423,6 +787,11 @@ export const EN = {
    'ui.referenceTypeOutfit': 'Outfit',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': 'Prefer same outfit',
@@ -22533,7 +22639,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
    'ui.outfitReferenceUnsupported':
      "This model doesn't support Outfit references, so this one is skipped when generating.",
    'ui.encodesOnGenerate2AnlasCachedAfterward': 'Encodes on generate (2 Anlas, cached afterward)',
-@@ -676,6 +1044,8 @@ export const EN = {
+@@ -676,6 +1045,8 @@ export const EN = {
    'ui.directorAnalyze': 'Analyze',
    'ui.directorSelectTool': 'Pick a tool (double-click to run it right away)',
    'ui.directorOpenImageFirst': 'Open an image first',
@@ -22542,7 +22648,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
    'ui.directorInstantRun': 'Run director tools instantly',
    'ui.directorInstantRunHint':
      'A single click runs the tool (off: pick a tool, then press the button)',
-@@ -994,5 +1364,6 @@ export const EN = {
+@@ -994,5 +1365,6 @@ export const EN = {
    'ui.onboardingPromptSingleHint': 'All tags in one place.',
    'ui.onboardingPromptSplit': 'Three boxes',
    'ui.onboardingPromptSplitHint': 'Keep your usual tags fixed and edit only what changes.',
@@ -22551,7 +22657,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7c
 +  'ui.shortcutAlreadyInUse': 'Shortcut already assigned to "{0}"'
  } as const satisfies MessageCatalog
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb9476646bc062a2 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b3cc6eddc 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
 @@ -102,6 +102,11 @@ export const KO = {
@@ -22566,7 +22672,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
    'ui.finishPositionEditing': '위치 편집 완료',
    'ui.positionGridCount': '{0} 개수',
    'ui.decreaseBatchCount': '배치 수 감소',
-@@ -178,6 +183,352 @@ export const KO = {
+@@ -178,6 +183,353 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -22852,6 +22958,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
 +  'ui.customAutoCensorChangeModel': '모델 파일 바꾸기',
 +  'ui.customAutoCensorTagsValue': '대상 태그: {0}',
 +  'ui.customAutoCensorChangeTags': '대상 태그 바꾸기',
++  'ui.customTopSetBadChangedSinceValue': 'changedSince 시각을 읽을 수 없습니다: {0}',
 +  'ui.customCensorBlobNone': '지울 칠이 없습니다 — 칠한 자리를 눌러 주세요',
 +  'ui.customScenePreview': '미리보기',
 +  'ui.customScenePreviewHint':
@@ -22919,7 +23026,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +664,7 @@ export const KO = {
+@@ -313,6 +665,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -22927,7 +23034,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
    'ui.anlasPaidReasonCharacterReference': '캐릭터 레퍼런스',
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
-@@ -415,6 +767,11 @@ export const KO = {
+@@ -415,6 +768,11 @@ export const KO = {
    'ui.referenceTypeOutfit': '의상',
    'ui.referenceTypeDelta': '델타',
    'ui.preferSameOutfit': '같은 의상 우선',
@@ -22939,7 +23046,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
    'ui.outfitReferenceUnsupported': '이 모델은 의상 레퍼런스를 지원하지 않아 생성 시 빠집니다.',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '생성 시 인코딩 (2 Anlas, 이후 캐시)',
    'ui.metadataVibeValue': '메타데이터 바이브 {0}',
-@@ -664,6 +1021,7 @@ export const KO = {
+@@ -664,6 +1022,7 @@ export const KO = {
    'ui.directorAnalyze': '분석하기',
    'ui.directorSelectTool': '툴을 골라 주세요 (더블클릭하면 바로 실행)',
    'ui.directorOpenImageFirst': '먼저 이미지를 열어 주세요',
@@ -22947,7 +23054,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
    'ui.directorInstantRun': '디렉터 툴 즉시 실행',
    'ui.directorInstantRunHint': '툴을 한 번 클릭하면 바로 실행 (끄면 고른 뒤 버튼으로 실행)',
    'ui.back': '뒤로',
-@@ -973,7 +1331,8 @@ export const KO = {
+@@ -973,7 +1332,8 @@ export const KO = {
    'ui.onboardingPromptSingleHint': '모든 태그를 한곳에 씁니다.',
    'ui.onboardingPromptSplit': '세 칸',
    'ui.onboardingPromptSplitHint': '자주 쓰는 태그는 고정해 두고 바꿀 부분만 고칩니다.',
@@ -22958,7 +23065,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb947664
  
  export type MessageId = keyof typeof KO
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e05a51acb 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb416757ab4e 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
 @@ -101,6 +101,11 @@ export const ZH_CN = {
@@ -22973,7 +23080,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
    'ui.finishPositionEditing': '完成位置编辑',
    'ui.positionGridCount': '{0}数',
    'ui.decreaseBatchCount': '减少批次数量',
-@@ -176,6 +181,339 @@ export const ZH_CN = {
+@@ -176,6 +181,340 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -23248,6 +23355,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
 +  'ui.customAutoCensorChangeModel': '更换模型文件',
 +  'ui.customAutoCensorTagsValue': '目标标签：{0}',
 +  'ui.customAutoCensorChangeTags': '更改目标标签',
++  'ui.customTopSetBadChangedSinceValue': '无法读取 changedSince 时间：{0}',
 +  'ui.customCensorBlobNone': '这里没有可擦除的涂抹 — 请点击涂抹处',
 +  'ui.customScenePreview': '预览',
 +  'ui.customScenePreviewHint':
@@ -23313,7 +23421,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +648,7 @@ export const ZH_CN = {
+@@ -310,6 +649,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -23321,7 +23429,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
    'ui.anlasPaidReasonCharacterReference': '角色参考',
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
-@@ -412,6 +751,11 @@ export const ZH_CN = {
+@@ -412,6 +752,11 @@ export const ZH_CN = {
    'ui.referenceTypeOutfit': '服装',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': '优先相同服装',
@@ -23333,7 +23441,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
    'ui.outfitReferenceUnsupported': '此模型不支持服装参考，生成时将跳过此参考。',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '生成时编码（2 Anlas，之后缓存）',
    'ui.metadataVibeValue': '元数据氛围传递 {0}',
-@@ -656,6 +1000,7 @@ export const ZH_CN = {
+@@ -656,6 +1001,7 @@ export const ZH_CN = {
    'ui.directorAnalyze': '分析',
    'ui.directorSelectTool': '请选择工具（双击可直接执行）',
    'ui.directorOpenImageFirst': '请先打开图片',
@@ -23341,7 +23449,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
    'ui.directorInstantRun': '导演工具即时执行',
    'ui.directorInstantRunHint': '单击工具即直接执行（关闭时选择后点击按钮执行）',
    'ui.back': '后退',
-@@ -958,5 +1303,6 @@ export const ZH_CN = {
+@@ -958,5 +1304,6 @@ export const ZH_CN = {
    'ui.onboardingPromptSingleHint': '所有标签写在一处。',
    'ui.onboardingPromptSplit': '三个框',
    'ui.onboardingPromptSplitHint': '常用标签固定下来，只改需要变化的部分。',
@@ -23350,7 +23458,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e
 +  'ui.shortcutAlreadyInUse': '该快捷键已分配给“{0}”'
  } satisfies MessageCatalog
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82140c8ab0 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..6eb1cd141c0e905ac786be97ea324cbfcf9bdc13 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -1,3 +1,4 @@
@@ -23507,7 +23615,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +618,386 @@ export interface RecoverableBackup {
+@@ -502,7 +618,388 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -23609,6 +23717,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
 +  noImageScenes?: string[]
 +  /** [custom] 미리보기 전용 임시 씬이라 받지 않은 씬 이름 */
 +  previewScenes?: string[]
++  /** [custom] changedSince 뒤에 대표가 바뀌지 않아 건너뛴 씬 수 */
++  notChanged?: number
 +  /** [custom] 걸린 시간(초) */
 +  seconds?: number
 +}
@@ -23894,7 +24004,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +1123,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +1125,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -23919,7 +24029,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +1180,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +1182,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -23929,7 +24039,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -784,6 +1298,13 @@ export interface IpcInvokeMap {
+@@ -784,6 +1300,13 @@ export interface IpcInvokeMap {
    'backup:restore': { req: { id: string }; res: { restarting: true } | { error: string } }
    /** 특정 프리셋의 씬 목록 */
    'scenes:list': { req: { presetId: number }; res: { items: Scene[] } }
@@ -23943,7 +24053,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    'scenes:create': { req: { presetId: number; name: string }; res: { id: number } }
    'scenes:get': { req: { id: number }; res: { scene: Scene | null } }
    'scenes:update': {
-@@ -797,6 +1318,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1320,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -23953,7 +24063,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1355,72 @@ export interface IpcInvokeMap {
+@@ -831,14 +1357,72 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -24028,7 +24138,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1525,13 @@ export interface IpcEventMap {
+@@ -943,6 +1527,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -24042,7 +24152,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..5c3ebf637375bcb22a9f775fc270ce82
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1548,22 @@ export interface IpcEventMap {
+@@ -959,6 +1550,22 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -27181,10 +27291,10 @@ index 0000000000000000000000000000000000000000..72332acc87ee3c51060777ff6fa7e041
 +})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0eb715a556e038cf9b42b964686596ac030c494
+index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b99df0e1d4
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,472 @@
 +import { spawn } from 'child_process'
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { request } from 'http'
@@ -27624,6 +27734,36 @@ index 0000000000000000000000000000000000000000..d0eb715a556e038cf9b42b964686596a
 +
 +      expect(result(answers.get(5)).isError).toBe(true) // 범위 없이 전체는 안 뽑는다
 +      expect(result(answers.get(6)).isError).toBe(true) // 그림 밖
++    }
++  )
++
++  it(
++    'waits for a job to finish when asked, and gives up after the timeout',
++    { timeout: 60_000 },
++    async () => {
++      const preset = createPreset('기다림')
++      createScene(preset, '1')
++      const info = await start()
++      const first = await bridge(info, [
++        call(1, 'nais_generate', { preset: '기다림', scenes: ['1'] })
++      ])
++      const job = json(first.get(1)).job as string
++      const timed = await bridge(info, [
++        call(1, 'nais_generation_status', { job, wait: true, timeoutSeconds: 1 })
++      ])
++      expect(json(timed.get(1))).toMatchObject({ done: false, timedOut: true })
++
++      setTimeout(
++        () => recordMcpReport(`mcp:${job}`, { done: true, generated: 1, failed: 0, scenes: [] }),
++        1500
++      )
++      const done = await bridge(info, [
++        call(1, 'nais_generation_status', { job, wait: true, timeoutSeconds: 20 })
++      ])
++      const answer = json(done.get(1))
++      expect(answer).toMatchObject({ done: true, generated: 1 })
++      expect(answer.timedOut).toBeUndefined()
++      expect(answer.waitedSeconds).toBeGreaterThanOrEqual(1)
 +    }
 +  )
 +})
@@ -31615,10 +31755,10 @@ index 0000000000000000000000000000000000000000..da45529f55df35f0f9fbd5c495af6ce8
 +})
 diff --git a/tests/custom-top-set.integration.ts b/tests/custom-top-set.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f724b1c0f2d147bf8c85f0634dc543c5ecaa68a5
+index 0000000000000000000000000000000000000000..c9cd16cf35e6a256d2ae81b5694982576f867e16
 --- /dev/null
 +++ b/tests/custom-top-set.integration.ts
-@@ -0,0 +1,657 @@
+@@ -0,0 +1,725 @@
 +import {
 +  existsSync,
 +  mkdirSync,
@@ -31657,7 +31797,13 @@ index 0000000000000000000000000000000000000000..f724b1c0f2d147bf8c85f0634dc543c5
 +  setWatchRequestHandler,
 +  stopWatchFolder
 +} from '../src/main/custom/watch-folder'
-+import { createPreset, createScene, listPresets, listScenes } from '../src/main/scenes/repo'
++import {
++  createPreset,
++  createScene,
++  listPresets,
++  listScenes,
++  pinSceneCover
++} from '../src/main/scenes/repo'
 +
 +// [custom] 대표 세트 받기: 씬마다 대표 이미지 1장, 같은 그림은 건너뛰고 바뀐 그림은 옛 것을 휴지통으로
 +const environment = vi.hoisted(() => ({ directory: '' }))
@@ -31845,6 +31991,60 @@ index 0000000000000000000000000000000000000000..f724b1c0f2d147bf8c85f0634dc543c5
 +    expect(read(dest, 'a.png')).toBe('a-9')
 +  })
 +
++  it('exports only scenes whose cover changed since a time, or that are missing there', async () => {
++    const preset = createPreset('p')
++    const a = createScene(preset, 'a')
++    const b = createScene(preset, 'b')
++    const c = createScene(preset, 'c')
++    const old = 1_700_000_000
++    for (const [id, body] of [
++      [a, 'a-1'],
++      [b, 'b-1'],
++      [c, 'c-1']
++    ] as const)
++      utimesSync(addImage(id, body), old, old)
++    const dest = join(environment.directory, 'out')
++    await exportTopSet(preset, dest, { trash, format: 'original' })
++    const since = Date.now() - 1000
++
++    // b는 다시 뽑음(새 파일), c는 받은 폴더에서 지워짐, a는 그대로
++    addImage(b, 'b-2')
++    rmSync(join(dest, 'c.png'))
++    const r = await exportTopSet(preset, dest, { trash, format: 'original', changedSince: since })
++    expect(r).toMatchObject({ total: 3, notChanged: 1, replaced: 1, written: 1 })
++    expect(read(dest, 'b.png')).toBe('b-2')
++    expect(read(dest, 'c.png')).toBe('c-1')
++
++    // 옛 그림으로 대표를 바꿔도(setCover) 바뀐 것으로 친다
++    const first = getDb()
++      .prepare('SELECT id FROM images WHERE scene_id = ? ORDER BY id LIMIT 1')
++      .get(b) as { id: number }
++    pinSceneCover(b, first.id)
++    const again = await exportTopSet(preset, dest, {
++      trash,
++      format: 'original',
++      changedSince: Date.now() - 1000
++    })
++    expect(again).toMatchObject({ notChanged: 2, replaced: 1 })
++    expect(read(dest, 'b.png')).toBe('b-1')
++  })
++
++  it('reads changedSince from a request and refuses a bad time', () => {
++    const ok = parseTopSetRequest(
++      JSON.stringify({
++        action: 'exportTopSet',
++        preset: 'p',
++        changedSince: '2027-01-02T07:00:00+09:00'
++      })
++    )
++    expect(typeof ok === 'object' && ok.changedSince).toBe(Date.parse('2027-01-02T07:00:00+09:00'))
++    expect(
++      typeof parseTopSetRequest(
++        JSON.stringify({ action: 'exportTopSet', preset: 'p', changedSince: 'x' })
++      )
++    ).toBe('string')
++  })
++
 +  it('exports many scenes at once, each to its own file', async () => {
 +    const preset = createPreset('p')
 +    for (let i = 1; i <= 30; i++) addImage(createScene(preset, String(i)), `img-${i}`)
@@ -31909,13 +32109,21 @@ index 0000000000000000000000000000000000000000..f724b1c0f2d147bf8c85f0634dc543c5
 +      to: 'C:\\x',
 +      subfolders: null,
 +      format: null,
-+      byOrigin: false
++      byOrigin: false,
++      changedSince: null
 +    })
 +    expect(
 +      parseTopSetRequest(
 +        JSON.stringify({ action: 'exportTopSet', presets: ['a', 'b', 'a'], subfolders: false })
 +      )
-+    ).toEqual({ presets: ['a', 'b'], to: null, subfolders: false, format: null, byOrigin: false })
++    ).toEqual({
++      presets: ['a', 'b'],
++      to: null,
++      subfolders: false,
++      format: null,
++      byOrigin: false,
++      changedSince: null
++    })
 +    expect(typeof parseTopSetRequest('{"preset":"a"}')).toBe('string') // action 없음
 +    expect(typeof parseTopSetRequest('{"action":"exportTopSet"}')).toBe('string')
 +    expect(typeof parseTopSetRequest('not json')).toBe('string')
