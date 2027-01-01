@@ -5325,14 +5325,16 @@ index 0000000000000000000000000000000000000000..586e883856f395adb1c5b2bc9c8e0055
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de023a771f
+index 0000000000000000000000000000000000000000..0e1b5d99a1d9a4814a14f4f80ce69ee1967b72c8
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,564 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
++import { cpus } from 'os'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
 +import { WATCH_AUTOGEN_KEY } from '../../shared/custom-watch'
 +import type { FragmentRequestItem, TopSetResult, WatchRequestEvent } from '../../shared/types'
++import { getDb } from '../db'
 +import { getSetting, setSetting } from '../db/settings'
 +import { t } from '../i18n'
 +import { getMemoryImage, isMemoryPath } from '../images/storage'
@@ -5476,6 +5478,83 @@ index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de
 +  return { files, noImage, noImageScenes }
 +}
 +
++/** [custom] 한꺼번에 받는 장수 — sharp는 libuv 스레드(기본 4개)에서 돌아 그보다 많이 걸어도 빨라지지 않는다 */
++const EXPORT_JOBS = Math.max(2, Math.min(4, cpus().length - 1))
++
++// [custom] 받은 기록 — 받은 파일 → 어느 원본을 어떻게 받았는지. 다음에 같으면 읽지 않고 건너뛴다.
++let doneReady: object | null = null
++function doneDb(): ReturnType<typeof getDb> {
++  const db = getDb()
++  if (doneReady !== db) {
++    db.exec(
++      `CREATE TABLE IF NOT EXISTS custom_topset_done (
++         target TEXT PRIMARY KEY,
++         source TEXT NOT NULL,
++         source_size INTEGER NOT NULL,
++         source_mtime REAL NOT NULL,
++         convert INTEGER NOT NULL,
++         out_size INTEGER NOT NULL,
++         out_mtime REAL NOT NULL
++       )`
++    )
++    doneReady = db
++  }
++  return db
++}
++
++/** Windows는 대소문자를 가리지 않는다 */
++const doneKey = (target: string): string =>
++  process.platform === 'win32' ? resolve(target).toLowerCase() : resolve(target)
++
++interface DoneRow {
++  source: string
++  source_size: number
++  source_mtime: number
++  convert: number
++  out_size: number
++  out_mtime: number
++}
++
++function isDoneBefore(target: string, file: TopSetFile): boolean {
++  try {
++    const row = doneDb()
++      .prepare('SELECT * FROM custom_topset_done WHERE target = ?')
++      .get(doneKey(target)) as DoneRow | undefined
++    if (!row || row.source !== file.source || row.convert !== (file.convert ? 1 : 0)) return false
++    const src = statSync(file.source)
++    if (src.size !== row.source_size || src.mtimeMs !== row.source_mtime) return false
++    const out = statSync(target)
++    return out.isFile() && out.size === row.out_size && out.mtimeMs === row.out_mtime
++  } catch {
++    return false
++  }
++}
++
++function rememberDone(target: string, file: TopSetFile): void {
++  if (isMemoryPath(file.source)) return
++  try {
++    const src = statSync(file.source)
++    const out = statSync(target)
++    doneDb()
++      .prepare(
++        `INSERT OR REPLACE INTO custom_topset_done
++           (target, source, source_size, source_mtime, convert, out_size, out_mtime)
++         VALUES (?, ?, ?, ?, ?, ?, ?)`
++      )
++      .run(
++        doneKey(target),
++        file.source,
++        src.size,
++        src.mtimeMs,
++        file.convert ? 1 : 0,
++        out.size,
++        out.mtimeMs
++      )
++  } catch {
++    // 기록은 빨리 받으려는 것뿐 — 못 남겨도 다음에 다시 비교하면 된다
++  }
++}
++
 +function sameBytes(source: string, target: string): boolean {
 +  if (statSync(source).size !== statSync(target).size) return false
 +  return readFileSync(source).equals(readFileSync(target))
@@ -5501,6 +5580,7 @@ index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de
 +  dest: string,
 +  { trash = trashItem, format = getTopSetFormat(), byOrigin = false }: TopSetDeps = {}
 +): Promise<TopSetResult> {
++  const started = Date.now()
 +  const presetName = getPresetName(presetId)
 +  if (presetName == null) throw new Error(t('ui.customTopSetPresetMissing'))
 +  const { files, noImage, noImageScenes } = topSetFiles(presetId, format, byOrigin)
@@ -5521,10 +5601,16 @@ index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de
 +    autoPaintScenes: files.filter((f) => f.auto).map((f) => f.scene),
 +    noImageScenes
 +  }
-+  for (const file of files) {
++  // [custom] 여러 장을 한꺼번에 — 한 장씩이면 2000장에 10분이 넘는다 (WebP 줄이기가 제일 느림)
++  const one = async (file: TopSetFile): Promise<void> => {
 +    const target = join(dest, file.name)
 +    try {
 +      if (byOrigin) mkdirSync(dirname(target), { recursive: true })
++      // [custom] 지난번에 받은 그대로면(원본·받은 파일 모두 크기·시각이 같으면) 읽지도 줄이지도 않는다
++      if (!isMemoryPath(file.source) && isDoneBefore(target, file)) {
++        result.same++
++        return
++      }
 +      let memory = isMemoryPath(file.source) ? getMemoryImage(file.source) : null
 +      if (isMemoryPath(file.source) && !memory) throw new Error('expired')
 +      // 줄여서 받기 — 같은 그림은 늘 같은 바이트가 나와, 아래의 '똑같으면 건너뛰기'가 그대로 통한다
@@ -5541,13 +5627,15 @@ index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de
 +        const same = memory ? readFileSync(target).equals(memory) : sameBytes(file.source, target)
 +        if (same) {
 +          result.same++
-+          continue
++          rememberDone(target, file)
++          return
 +        }
 +        // 여기까지 왔으면 원본을 읽을 수 있다 (없으면 위에서 실패로 끝나 옛 그림은 그대로)
 +        await trash(target)
 +      }
 +      if (memory) writeFileSync(target, memory)
 +      else copyFileSync(file.source, target)
++      rememberDone(target, file)
 +      // 줄여서 받았으면 전에 원본으로 받아 둔 같은 이름의 PNG는 휴지통으로 (두 벌이 남지 않게)
 +      if (file.sibling) {
 +        const old = join(dest, file.sibling)
@@ -5566,6 +5654,12 @@ index 0000000000000000000000000000000000000000..f3289b7df9d8c3a1768f4b5679ee26de
 +      result.failed++
 +    }
 +  }
++  let next = 0
++  const worker = async (): Promise<void> => {
++    while (next < files.length) await one(files[next++])
++  }
++  await Promise.all(Array.from({ length: Math.min(EXPORT_JOBS, files.length) }, worker))
++  result.seconds = Math.round((Date.now() - started) / 100) / 10
 +  return result
 +}
 +
@@ -21463,7 +21557,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..ef42942741a00624d224955bc15d8c81
 +  'ui.shortcutAlreadyInUse': '该快捷键已分配给“{0}”'
  } satisfies MessageCatalog
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07067671e5 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..e5ba5504623f4be04c5b39947d31604f66cdbaf3 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -135,12 +135,47 @@ export interface QueueItem {
@@ -21613,7 +21707,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
  }
  
  /** 씬 상세의 생성 이미지 (페이지네이션 단위) */
-@@ -502,7 +615,353 @@ export interface RecoverableBackup {
+@@ -502,7 +615,355 @@ export interface RecoverableBackup {
  }
  
  /** IPC invoke 채널 계약: 채널명 → (요청, 응답) */
@@ -21709,6 +21803,8 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
 +  autoPaintScenes?: string[]
 +  /** [custom] 그림이 없어 건너뛴 씬 이름 */
 +  noImageScenes?: string[]
++  /** [custom] 걸린 시간(초) */
++  seconds?: number
 +}
 +
 +/** [custom] 검열(흰칠)할 그림을 연 결과 */
@@ -21967,7 +22063,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    'db:status': { req: void; res: { version: number; path: string } }
    /** 앱 버전 */
    'app:version': { req: void; res: { version: string } }
-@@ -628,6 +1087,24 @@ export interface IpcInvokeMap {
+@@ -628,6 +1089,24 @@ export interface IpcInvokeMap {
    'chars:clearThumbnail': { req: { id: number }; res: void }
    'chars:reorder': { req: { order: CharacterOrderEntry[] }; res: void }
    'chars:folderCreate': { req: { name: string }; res: { id: number } }
@@ -21992,7 +22088,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    'chars:folderRename': { req: { id: number; name: string }; res: void }
    'chars:folderCollapse': { req: { id: number; collapsed: boolean }; res: void }
    'chars:folderColor': { req: { id: number; color: string | null }; res: void }
-@@ -667,7 +1144,8 @@ export interface IpcInvokeMap {
+@@ -667,7 +1146,8 @@ export interface IpcInvokeMap {
    /** 파일 탐색기에서 해당 파일 위치 열기 (파일 선택 상태로) */
    'images:showInFolder': { req: { filePath: string }; res: void }
    /** 다른 이름으로 저장 — 파일 저장 다이얼로그로 복사 */
@@ -22002,7 +22098,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    /** 편집기(모자이크 등)의 결과 base64 PNG를 곧바로 원하는 위치에 저장 — 적용/저장 단계 없이 바로 내려받기 */
    'images:saveBase64As': { req: { base64: string; defaultName?: string }; res: { saved: boolean } }
    /** 이미지를 클립보드로 복사 */
-@@ -797,6 +1275,9 @@ export interface IpcInvokeMap {
+@@ -797,6 +1277,9 @@ export interface IpcInvokeMap {
    }
    'scenes:duplicate': { req: { id: number }; res: { id: number } }
    'scenes:delete': { req: { id: number }; res: void }
@@ -22012,7 +22108,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    'scenes:reorder': { req: { ids: number[] }; res: void }
    /** 예약: 전체 취소(count=0 등 절대값 설정 — 출연 내역도 함께 초기화) */
    'scenes:setReserveAll': { req: { presetId: number; count: number }; res: void }
-@@ -831,14 +1312,72 @@ export interface IpcInvokeMap {
+@@ -831,14 +1314,72 @@ export interface IpcInvokeMap {
    'scenes:openFolder': { req: { sceneId: number }; res: { ok: boolean } }
    /** 씬 JSON 내보내기/불러오기 (파일 다이얼로그, 활성 프리셋 기준) */
    'scenes:exportJson': { req: { presetId: number }; res: { saved: boolean } }
@@ -22087,7 +22183,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    'vibes:list': { req: void; res: { folders: ListFolder[]; items: VibeItem[] } }
    /** 파일 다이얼로그(다중)로 추가 */
    'vibes:add': { req: { folderId: number | null }; res: { count: number } }
-@@ -943,6 +1482,13 @@ export interface IpcEventMap {
+@@ -943,6 +1484,13 @@ export interface IpcEventMap {
      tier?: SubscriptionInfo['tier'] | null
      usage?: OpusUsageStatus
    }
@@ -22101,7 +22197,7 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..13857e7cab00cb43b3d96a4f5347fc07
    /** 수동 선택 또는 V5 게이지 소진으로 활성 계정이 바뀜 */
    'nai:accountChanged': {
      accountId: string | null
-@@ -959,6 +1505,16 @@ export interface IpcEventMap {
+@@ -959,6 +1507,16 @@ export interface IpcEventMap {
    /** 씬에 새 이미지가 생성됨 (목록/상세 갱신). filePath로 카드 즉시 낙관적 갱신 */
    'scenes:changed': { sceneId: number; filePath: string }
    'scenes:reservationsChanged': Record<string, never>
@@ -28525,10 +28621,10 @@ index 0000000000000000000000000000000000000000..da45529f55df35f0f9fbd5c495af6ce8
 +})
 diff --git a/tests/custom-top-set.integration.ts b/tests/custom-top-set.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..807c713b2e440dc77058bdb019b3a255526cf1d3
+index 0000000000000000000000000000000000000000..f724b1c0f2d147bf8c85f0634dc543c5ecaa68a5
 --- /dev/null
 +++ b/tests/custom-top-set.integration.ts
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,657 @@
 +import {
 +  existsSync,
 +  mkdirSync,
@@ -28537,6 +28633,7 @@ index 0000000000000000000000000000000000000000..807c713b2e440dc77058bdb019b3a255
 +  readdirSync,
 +  renameSync,
 +  rmSync,
++  statSync,
 +  utimesSync,
 +  writeFileSync
 +} from 'fs'
@@ -28726,6 +28823,42 @@ index 0000000000000000000000000000000000000000..807c713b2e440dc77058bdb019b3a255
 +    expect(trashed).toEqual([join(dest, 'b.png')])
 +    expect(read(join(environment.directory, 'bin'), '0-b.png')).toBe('b-1') // 옛 그림은 휴지통에
 +    expect(read(dest, 'memo.txt')).toBe('keep')
++  })
++
++  it('skips files it exported before without reading them, and compares again once either side changes', async () => {
++    const preset = createPreset('p')
++    const a = createScene(preset, 'a')
++    const source = addImage(a, 'a-1')
++    utimesSync(source, 1_700_000_000, 1_700_000_000) // 되돌려 놓을 수 있게 딱 떨어지는 시각
++    const dest = join(environment.directory, 'out')
++    expect(await exportTopSet(preset, dest, { trash })).toMatchObject({ written: 1 })
++    const { mtime } = statSync(source)
++
++    // 크기·시각이 그대로면 원본을 다시 읽지 않는다 — 내용을 몰래 바꿔도 '같음'
++    writeFileSync(source, 'a-9')
++    utimesSync(source, mtime, mtime)
++    expect(await exportTopSet(preset, dest, { trash })).toMatchObject({ same: 1, replaced: 0 })
++    expect(read(dest, 'a.png')).toBe('a-1')
++
++    // 원본 시각이 바뀌면 다시 비교해서 바꾼다
++    utimesSync(source, new Date(mtime.getTime() + 5000), new Date(mtime.getTime() + 5000))
++    expect(await exportTopSet(preset, dest, { trash })).toMatchObject({ replaced: 1 })
++    expect(read(dest, 'a.png')).toBe('a-9')
++
++    // 받은 파일을 손대도 다시 비교한다
++    writeFileSync(join(dest, 'a.png'), 'hand edit')
++    expect(await exportTopSet(preset, dest, { trash })).toMatchObject({ replaced: 1 })
++    expect(read(dest, 'a.png')).toBe('a-9')
++  })
++
++  it('exports many scenes at once, each to its own file', async () => {
++    const preset = createPreset('p')
++    for (let i = 1; i <= 30; i++) addImage(createScene(preset, String(i)), `img-${i}`)
++    const dest = join(environment.directory, 'out')
++    const result = await exportTopSet(preset, dest, { trash })
++    expect(result).toMatchObject({ total: 30, written: 30, failed: 0 })
++    expect(typeof result.seconds).toBe('number')
++    for (let i = 1; i <= 30; i++) expect(read(dest, `${i}.png`)).toBe(`img-${i}`)
 +  })
 +
 +  it('keeps the old file when the cover image is missing, and counts it as failed', async () => {
