@@ -27918,20 +27918,12 @@ index 0000000000000000000000000000000000000000..854ae613d42ba5c23a156dfbc75673f0
 +})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c2ef6eee5f8415ee6cc3f400a5bdda1b9885c57
+index 0000000000000000000000000000000000000000..b6b4e082d3c2a72c329f371cb8713c7aba26d298
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
 @@ -0,0 +1,580 @@
 +import { spawn } from 'child_process'
-+import {
-+  copyFileSync,
-+  existsSync,
-+  mkdirSync,
-+  mkdtempSync,
-+  readFileSync,
-+  rmSync,
-+  writeFileSync
-+} from 'fs'
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 +import { request } from 'http'
 +import { tmpdir } from 'os'
 +import { join, resolve } from 'path'
@@ -27945,6 +27937,7 @@ index 0000000000000000000000000000000000000000..4c2ef6eee5f8415ee6cc3f400a5bdda1
 +  stopMcpBridges,
 +  stopMcpServer
 +} from '../src/main/custom/mcp-server'
++import { prepareBridgeRuntime } from '../src/main/custom/mcp-runtime'
 +import { closeDb, getDb, initDb } from '../src/main/db'
 +import { createPreset, createScene, listScenes } from '../src/main/scenes/repo'
 +import sharp from '../src/main/sharp'
@@ -28469,11 +28462,18 @@ index 0000000000000000000000000000000000000000..4c2ef6eee5f8415ee6cc3f400a5bdda1
 +    { timeout: 60_000 },
 +    async () => {
 +      const info = await start()
-+      // 사본 이름으로 돌리면 업데이트 표시를 보고도 끝나지 않는다
-+      const copy = join(environment.directory, 'nais3-mcp.exe')
-+      copyFileSync(process.execPath, copy)
++      // 사본(앱과 같은 복사 규칙)으로 돌리면 업데이트 표시를 보고도 끝나지 않는다
++      const runtime = await prepareBridgeRuntime({
++        userData: environment.directory,
++        execPath: process.execPath,
++        bridgePath: BRIDGE,
++        stamp: 'test',
++        platform: 'win32'
++      })
 +      stopMcpBridges(environment.directory)
-+      const child = spawn(copy, [BRIDGE, info], { stdio: ['pipe', 'pipe', 'inherit'] })
++      const child = spawn(runtime!.command, [runtime!.bridge, info], {
++        stdio: ['pipe', 'pipe', 'inherit']
++      })
 +      const lines: Record<string, unknown>[] = []
 +      let buffer = ''
 +      child.stdout.setEncoding('utf8')
