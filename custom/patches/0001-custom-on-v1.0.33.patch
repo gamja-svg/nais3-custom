@@ -200,10 +200,10 @@ index 41fe173dfbeb60bba22886beb70102b321b5e44b..90abc42da88e18a54eacaf641258fe5d
  # (in minutes). pnpm 11 defaults to 1 day.
 diff --git a/resources/nais3-mcp-bridge.cjs b/resources/nais3-mcp-bridge.cjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac53def44b3
+index 0000000000000000000000000000000000000000..27e52371973d7d34bf230fe5ad1b4774250d9159
 --- /dev/null
 +++ b/resources/nais3-mcp-bridge.cjs
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,177 @@
 +#!/usr/bin/env node
 +/*
 + * [custom] NAIS3 MCP 다리 — Claude 데스크톱 앱이 띄우는 stdio MCP 서버.
@@ -222,7 +222,7 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +/* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/explicit-function-return-type */
 +'use strict'
 +const { readFileSync, statSync } = require('fs')
-+const { dirname, join } = require('path')
++const { basename, dirname, join } = require('path')
 +const http = require('http')
 +
 +const infoPath =
@@ -240,10 +240,15 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +    return false
 +  }
 +}
-+if (updating()) process.exit(0)
-+setInterval(() => {
++// 사용자 폴더의 사본(nais3-mcp.exe)으로 돌 때는 설치기가 건드리지 않으니 끝낼 필요가 없다 —
++// 업데이트 동안 "꺼져 있음"으로 답하다가 NAIS3가 다시 켜지면 그대로 이어 붙는다.
++const fromRuntimeCopy = basename(process.execPath).toLowerCase() === 'nais3-mcp.exe'
++if (!fromRuntimeCopy) {
 +  if (updating()) process.exit(0)
-+}, 1000).unref()
++  setInterval(() => {
++    if (updating()) process.exit(0)
++  }, 1000).unref()
++}
 +
 +function readInfo() {
 +  try {
@@ -252,6 +257,21 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +    return null
 +  }
 +}
++
++// 도구 목록이 바뀌면(새 판으로 업데이트) Claude 앱에 알려 다시 받게 한다
++let listedTools = null
++function toolKey(tools) {
++  return JSON.stringify(tools.map((t) => t.name))
++}
++setInterval(() => {
++  if (listedTools === null) return
++  const info = readInfo()
++  if (!info || !info.tools) return
++  const key = toolKey(info.tools)
++  if (key === listedTools) return
++  listedTools = key
++  write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
++}, 3000).unref()
 +
 +function write(message) {
 +  process.stdout.write(JSON.stringify(message) + '\n')
@@ -319,7 +339,7 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +      const info = readInfo()
 +      return reply({
 +        protocolVersion: (params && params.protocolVersion) || '2025-06-18',
-+        capabilities: { tools: { listChanged: false } },
++        capabilities: { tools: { listChanged: true } },
 +        serverInfo: { name: 'nais3', version: (info && info.version) || '0' },
 +        instructions:
 +          '관리자 PC의 NAIS3 커스텀판. 읽기(목록·씬·그림·모아보기)는 자유롭게, 생성(nais_generate, nais_import_scenes generate)은 Anlas를 쓰니 요청받은 씬만. 검열(autoCensor)·씬 치우기는 관리자가 시켰을 때만.'
@@ -329,7 +349,9 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +      return reply({})
 +    case 'tools/list': {
 +      const info = readInfo()
-+      return reply({ tools: (info && info.tools) || [] })
++      const tools = (info && info.tools) || []
++      listedTools = toolKey(tools)
++      return reply({ tools })
 +    }
 +    case 'tools/call':
 +      return reply(await call(params && params.name, params && params.arguments))
@@ -359,6 +381,76 @@ index 0000000000000000000000000000000000000000..3a5130800c0370548735086ce7fe4ac5
 +  }
 +})
 +process.stdin.on('end', () => process.exit(0))
+diff --git a/scripts/custom-verify-mcp-runtime.mjs b/scripts/custom-verify-mcp-runtime.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9f3895d7e430f5989b88bb0dcd468a472c76d1d
+--- /dev/null
++++ b/scripts/custom-verify-mcp-runtime.mjs
+@@ -0,0 +1,64 @@
++// [custom] MCP 다리 사본 확인 — 설치 폴더 밖으로 복사한 실행 파일(nais3-mcp.exe)이
++// Node로 돌아 다리 스크립트에 답하는지, 업데이트 표시를 보고도 끝나지 않는지 본다 (Windows 빌드 뒤).
++// 사용: node scripts/custom-verify-mcp-runtime.mjs dist/win-unpacked
++import { spawn } from 'child_process'
++import { copyFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
++import { tmpdir } from 'os'
++import { join } from 'path'
++
++const unpacked = process.argv[2] ?? 'dist/win-unpacked'
++const exe = readdirSync(unpacked).find((f) => /^nais3\.exe$/i.test(f))
++if (!exe) throw new Error(`no NAIS3.exe in ${unpacked}`)
++const dir = mkdtempSync(join(tmpdir(), 'nais3-mcp-runtime-'))
++// 앱과 같은 규칙: 실행 파일 + 옆의 .dll·.dat·.bin
++for (const f of readdirSync(unpacked, { withFileTypes: true }))
++  if (f.isFile() && /\.(dll|dat|bin)$/i.test(f.name))
++    copyFileSync(join(unpacked, f.name), join(dir, f.name))
++copyFileSync(join(unpacked, exe), join(dir, 'nais3-mcp.exe'))
++copyFileSync(
++  join(unpacked, 'resources', 'app.asar.unpacked', 'resources', 'nais3-mcp-bridge.cjs'),
++  join(dir, 'nais3-mcp-bridge.cjs')
++)
++const info = join(dir, 'custom-mcp.json')
++writeFileSync(
++  info,
++  JSON.stringify({ port: 1, token: 'x', version: 'check', tools: [{ name: 'nais_check' }] })
++)
++writeFileSync(join(dir, 'custom-mcp.updating'), new Date().toISOString())
++
++const child = spawn(join(dir, 'nais3-mcp.exe'), [join(dir, 'nais3-mcp-bridge.cjs'), info], {
++  env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
++  stdio: ['pipe', 'pipe', 'inherit']
++})
++const answers = new Map()
++let buffer = ''
++child.stdout.setEncoding('utf8')
++child.stdout.on('data', (c) => {
++  buffer += c
++  let n
++  while ((n = buffer.indexOf('\n')) >= 0) {
++    const msg = JSON.parse(buffer.slice(0, n))
++    buffer = buffer.slice(n + 1)
++    if (msg.id !== undefined) answers.set(msg.id, msg)
++  }
++})
++child.stdin.write(
++  JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n'
++)
++child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n')
++
++const deadline = Date.now() + 30_000
++while (answers.size < 2) {
++  if (child.exitCode !== null) throw new Error(`runtime bridge exited with ${child.exitCode}`)
++  if (Date.now() > deadline) throw new Error('runtime bridge did not answer')
++  await new Promise((r) => setTimeout(r, 200))
++}
++// 업데이트 표시가 있어도 사본 다리는 살아 있어야 한다
++await new Promise((r) => setTimeout(r, 2500))
++if (child.exitCode !== null) throw new Error('runtime bridge quit on the update marker')
++const tools = answers.get(2).result.tools.map((t) => t.name)
++if (tools.join() !== 'nais_check') throw new Error(`unexpected tools: ${tools.join()}`)
++child.kill()
++await new Promise((r) => setTimeout(r, 500))
++rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
++console.log(`mcp runtime ok (${answers.get(1).result.serverInfo.version})`)
 diff --git a/scripts/verify-packaged-app.mjs b/scripts/verify-packaged-app.mjs
 index cab56ddf3c0350deb82771b77f7f68f0fb7a6281..b8962eb7ad2d69f8d84b160bf67c6e7e8fe8f303 100644
 --- a/scripts/verify-packaged-app.mjs
@@ -3518,12 +3610,122 @@ index 0000000000000000000000000000000000000000..4893cf1d4f6346ee57b33ab986dd5493
 +  }))
 +  return { outcome, items }
 +}
+diff --git a/src/main/custom/mcp-runtime.ts b/src/main/custom/mcp-runtime.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c92ce1ed2ad0b3caa47aae672de3496f92d762da
+--- /dev/null
++++ b/src/main/custom/mcp-runtime.ts
+@@ -0,0 +1,104 @@
++import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
++import { dirname, join } from 'path'
++
++/**
++ * [custom] MCP 다리가 설치 폴더 밖에서 돌게 하는 실행 파일 사본.
++ *
++ * 다리는 NAIS3.exe를 Node로 돌리므로, 설치 폴더의 NAIS3.exe로 돌면 업데이트 설치기가
++ * 그 프로세스를 끄고(설치 폴더에서 도는 프로세스는 전부 끈다) Claude 앱을 다시 켜야 다시 붙는다.
++ * 사용자 폴더에 사본(`custom-mcp/runtime/nais3-mcp.exe`)을 두고 Claude 앱이 그것을 띄우면
++ * 업데이트 동안에도 다리가 살아 있고, NAIS3가 다시 켜지면 새 포트·토큰으로 바로 이어 붙는다.
++ *
++ * - Windows에서만 만든다. 실행 파일과 바로 옆의 .dll·.dat·.bin(ffmpeg·ICU·V8 스냅숏)만 복사한다.
++ * - Electron 판이 바뀌었을 때만 다시 복사한다. 사본이 돌고 있어 못 덮으면 있던 것을 그대로 쓴다.
++ * - 다리 스크립트는 작으니 켤 때마다 새로 복사한다 (다음에 다리가 뜰 때 새 판이 쓰인다).
++ */
++
++export const RUNTIME_EXE = 'nais3-mcp.exe'
++export const RUNTIME_BRIDGE = 'nais3-mcp-bridge.cjs'
++const STAMP = 'runtime.json'
++/** 실행 파일 옆에서 같이 복사할 파일 */
++const RUNTIME_FILE = /\.(dll|dat|bin)$/i
++
++export interface BridgeRuntime {
++  command: string
++  bridge: string
++}
++
++export interface RuntimeOptions {
++  userData: string
++  execPath: string
++  bridgePath: string
++  /** 사본이 맞는 판인지 가리는 값 (Electron 판) */
++  stamp: string
++  platform?: NodeJS.Platform
++}
++
++export function runtimeDir(userData: string): string {
++  return join(userData, 'custom-mcp', 'runtime')
++}
++
++async function readStamp(dir: string): Promise<string | null> {
++  try {
++    const parsed = JSON.parse(await readFile(join(dir, STAMP), 'utf8')) as { stamp?: unknown }
++    return typeof parsed.stamp === 'string' ? parsed.stamp : null
++  } catch {
++    return null
++  }
++}
++
++async function exists(path: string): Promise<boolean> {
++  try {
++    await stat(path)
++    return true
++  } catch {
++    return false
++  }
++}
++
++/** 임시 이름으로 복사한 뒤 바꿔 끼운다 — 도중에 꺼져도 반쪽 파일이 남지 않게 */
++async function copyAtomic(from: string, to: string): Promise<void> {
++  const part = `${to}.part`
++  await copyFile(from, part)
++  try {
++    await rename(part, to)
++  } catch (e) {
++    await rm(part, { force: true })
++    throw e
++  }
++}
++
++/**
++ * 사본을 준비하고 Claude 앱이 띄울 명령을 돌려준다.
++ * Windows가 아니거나 만들 수 없으면 null (설치 폴더의 실행 파일을 그대로 쓴다).
++ */
++export async function prepareBridgeRuntime(options: RuntimeOptions): Promise<BridgeRuntime | null> {
++  if ((options.platform ?? process.platform) !== 'win32') return null
++  const dir = runtimeDir(options.userData)
++  const command = join(dir, RUNTIME_EXE)
++  const bridge = join(dir, RUNTIME_BRIDGE)
++  try {
++    await mkdir(dir, { recursive: true })
++    // 다리 스크립트 — 켤 때마다 (돌고 있는 다리는 이미 읽어 둔 것을 쓴다)
++    await copyAtomic(options.bridgePath, bridge)
++    if ((await readStamp(dir)) === options.stamp && (await exists(command)))
++      return { command, bridge }
++    const source = dirname(options.execPath)
++    const files = (await readdir(source, { withFileTypes: true }))
++      .filter((e) => e.isFile() && RUNTIME_FILE.test(e.name))
++      .map((e) => e.name)
++    try {
++      for (const name of files) await copyAtomic(join(source, name), join(dir, name))
++      await copyAtomic(options.execPath, command)
++    } catch (e) {
++      // 사본 다리가 돌고 있어 못 덮음 — 있던 사본이 있으면 그것을 쓴다
++      if (await exists(command)) return { command, bridge }
++      throw e
++    }
++    await writeFile(join(dir, STAMP), JSON.stringify({ stamp: options.stamp, files }, null, 1))
++    return { command, bridge }
++  } catch (e) {
++    console.error('[custom] mcp runtime copy failed', e)
++    return null
++  }
++}
 diff --git a/src/main/custom/mcp-server.ts b/src/main/custom/mcp-server.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae7f0f63cc
+index 0000000000000000000000000000000000000000..da7ba0be086796662c26b3ab7fbcf919d42ac9e0
 --- /dev/null
 +++ b/src/main/custom/mcp-server.ts
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,1111 @@
 +import { execFileSync } from 'child_process'
 +import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 +import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
@@ -3551,8 +3753,9 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +import { anlasUsage } from '../nai/anlas-log'
 +import sharp from '../sharp'
 +import { markAutoCensored } from './censor'
-+import { runWatchRequest } from './top-set'
++import { runWatchRequest, watchRequestsRunning } from './top-set'
 +import { importWatchFile } from './watch-folder'
++import type { BridgeRuntime } from './mcp-runtime'
 +
 +/**
 + * [custom] 개인용 NAIS3 MCP — Claude가 감시 폴더 파일 없이 NAIS3를 바로 읽고 부리게 한다.
@@ -3581,6 +3784,26 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +  imported: (event: ReturnType<typeof importWatchFile>) => void
 +  /** [custom] 요청을 처리했다 — 화면이 감시 폴더 요청처럼 새로 읽게 (모아보기는 알리지 않는다) */
 +  requestDone?: (event: WatchRequestEvent) => void
++  /** [custom] 업데이트 (Windows 패키징 앱만) — 없으면 nais_update가 못 한다고 답한다 */
++  update?: UpdateControl
++  /** 그 밖에 업데이트를 미룰 까닭 (딸깍 검열 중 등) */
++  busy?: () => string | null
++  /** 시험용 — 생성이 끝나길 기다릴 때 보는 간격 */
++  updateIdlePollMs?: number
++}
++
++export interface UpdateControl {
++  check: () => Promise<{
++    current: string
++    latest: string | null
++    available: boolean
++    downloaded: boolean
++    installing: boolean
++  }>
++  /** 새 판을 받는다 (받아 뒀으면 바로 끝) */
++  download: () => Promise<void>
++  /** 받아 둔 판을 창 없이 설치하고 다시 켠다 */
++  install: () => void
 +}
 +
 +interface ToolResult {
@@ -3777,6 +4000,14 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +/** [custom] nais_generation_status wait — 다리의 요청 한도(10분)보다 짧게 */
 +const MAX_WAIT_SECONDS = 540
 +const WAIT_POLL_MS = 1000
++/** nais_update: 생성이 끝나길 기다리는 최대 시간 — 넘으면 설치는 NAIS3를 끌 때로 미룬다 */
++const UPDATE_IDLE_MAX_MS = 60 * 60 * 1000
++/** 이보다 오래 소식이 없는 job은 끝난 것으로 본다 (화면이 닫혀 결과가 안 온 경우) */
++const STALE_JOB_MS = 30 * 60 * 1000
++let updateJob: {
++  phase: 'downloading' | 'waitingForIdle' | 'installing'
++  busy: string | null
++} | null = null
 +
 +/** 렌더러가 보낸 생성 결과를 받아 둔다 — `mcp:`로 시작하는 파일 이름만 */
 +export function recordMcpReport(file: string, report: WatchGenerationReport): boolean {
@@ -3830,6 +4061,24 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +    })
 +    deps.generate(`${MCP_JOB_PREFIX}${job}`, groups, waitForSlot)
 +    return job
++  }
++
++  /** 생성 중이면 그 까닭 — 업데이트는 이것이 없어질 때까지 기다린다 */
++  const busyReason = (): string | null => {
++    const status = deps.queueStatus()
++    const left = status.items.filter(
++      (i) => i.state === 'pending' || i.state === 'generating'
++    ).length
++    if (left > 0) return `대기열 ${left}장`
++    if (status.running) return '대기열 실행 중'
++    const now = Date.now()
++    const open = [...reports.entries()].filter(
++      ([, r]) => !r.done && now - Date.parse(r.updatedAt) < STALE_JOB_MS
++    )
++    if (open.length > 0) return `생성 job ${open.map(([job]) => job).join(', ')}`
++    // 모아보기·대표 세트 받기 같은 요청은 이 요청(nais_update)과 따로 돈다
++    if (watchRequestsRunning() > 0) return '요청 처리 중'
++    return deps.busy?.() ?? null
 +  }
 +
 +  return [
@@ -4256,6 +4505,56 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +      }
 +    },
 +    {
++      name: 'nais_update',
++      description:
++        'NAIS3 커스텀판 업데이트 — check: true면 지금 판·새 판만 본다. 아니면 새 판을 받고, 생성(대기열·nais_generate job)이 다 끝나길 기다렸다가 창 없이 설치하고 다시 켠다. 설치하는 1분 안팎은 도구가 "꺼져 있음"으로 답하고, 다시 켜지면 그대로 이어 쓴다. 관리자가 시켰을 때만 부른다.',
++      inputSchema: {
++        type: 'object',
++        properties: {
++          check: { type: 'boolean', description: '확인만 (기본 false)' }
++        }
++      },
++      run: async (args) => {
++        const update = deps.update
++        if (!update)
++          return fail('이 NAIS3에서는 MCP로 업데이트할 수 없습니다 (Windows 설치판에서만 됩니다)')
++        const state = await update.check()
++        if (args.check === true || !state.available) return text({ ...state, job: updateJob })
++        if (updateJob) return text({ ...state, job: updateJob })
++        const busy = busyReason()
++        updateJob = { phase: 'downloading', busy }
++        void (async () => {
++          try {
++            await update.download()
++            const started = Date.now()
++            for (;;) {
++              const reason = busyReason()
++              if (!reason) break
++              updateJob = { phase: 'waitingForIdle', busy: reason }
++              if (Date.now() - started > UPDATE_IDLE_MAX_MS) {
++                // 오래 걸림 — 받아 둔 판은 NAIS3를 끌 때 설치된다
++                updateJob = null
++                return
++              }
++              await new Promise((resolve) => setTimeout(resolve, deps.updateIdlePollMs ?? 3000))
++            }
++            updateJob = { phase: 'installing', busy: null }
++            update.install()
++          } catch (e) {
++            console.error('[custom] mcp update failed', e)
++            updateJob = null
++          }
++        })()
++        return text({
++          ...state,
++          job: updateJob,
++          note: busy
++            ? `생성이 끝나면 설치합니다 (${busy}). nais_update({check:true})로 진행을 봅니다`
++            : '받는 대로 설치하고 다시 켭니다. 1분쯤 뒤 nais_update({check:true})로 current를 확인합니다'
++        })
++      }
++    },
++    {
 +      name: 'nais_anlas',
 +      description:
 +        '생성 전에 한도를 본다 — NAI 계정마다 Anlas 잔액·구독 등급·V5 게이지(Opus: 남은 %, 바닥났는지, 하루 충전량), Anlas 합계, 오늘·7일 쓴 Anlas, NAIS3 Anlas 가드(유료 요청 막기·하루 상한과 남은 양), 동시 생성 설정(게이지가 바닥나면 Anlas로 이어 뽑는지), 한 번에 뽑을 수 있는 씬 수. 잔액 조회는 Anlas를 쓰지 않는다.',
@@ -4475,39 +4774,61 @@ index 0000000000000000000000000000000000000000..f969e36b242d7dcd1d16c81937eb75ae
 +  server.listen(0, '127.0.0.1', () => {
 +    const address = server?.address()
 +    if (!address || typeof address === 'string') return
-+    mkdirSync(deps.userData, { recursive: true })
-+    writeFileSync(
-+      mcpInfoPath(deps.userData),
-+      JSON.stringify(
-+        {
-+          port: address.port,
-+          token,
-+          version: deps.version,
-+          pid: process.pid,
-+          tools: tools.map(({ name, description, inputSchema }) => ({
-+            name,
-+            description,
-+            inputSchema
-+          })),
-+          // Claude 데스크톱 앱 설정(claude_desktop_config.json)의 mcpServers에 넣을 값
-+          claudeDesktopConfig: {
-+            nais3: {
-+              command: deps.execPath,
-+              args: [deps.bridgePath, mcpInfoPath(deps.userData)],
-+              env: { ELECTRON_RUN_AS_NODE: '1' }
-+            }
-+          }
-+        },
-+        null,
-+        2
-+      )
-+    )
++    writeInfo = () => writeMcpInfo(deps, address.port, token, tools)
++    writeInfo()
 +  })
++}
++
++let writeInfo: (() => void) | null = null
++/** [custom] 다리를 설치 폴더 밖 사본으로 돌릴 때 — Claude 앱 설정 예시를 그 경로로 바꿔 쓴다 */
++let bridgeRuntime: BridgeRuntime | null = null
++
++export function setMcpBridgeRuntime(runtime: BridgeRuntime | null): void {
++  bridgeRuntime = runtime
++  writeInfo?.()
++}
++
++function writeMcpInfo(deps: McpDeps, port: number, token: string, tools: ToolDef[]): void {
++  mkdirSync(deps.userData, { recursive: true })
++  writeFileSync(
++    mcpInfoPath(deps.userData),
++    JSON.stringify(
++      {
++        port,
++        token,
++        version: deps.version,
++        pid: process.pid,
++        tools: tools.map(({ name, description, inputSchema }) => ({
++          name,
++          description,
++          inputSchema
++        })),
++        // Claude 데스크톱 앱 설정(claude_desktop_config.json)의 mcpServers에 넣을 값.
++        // 사본(runtime)이 있으면 그것을 쓴다 — 업데이트 동안에도 다리가 꺼지지 않는다
++        claudeDesktopConfig: {
++          nais3: {
++            command: bridgeRuntime?.command ?? deps.execPath,
++            args: [bridgeRuntime?.bridge ?? deps.bridgePath, mcpInfoPath(deps.userData)],
++            env: { ELECTRON_RUN_AS_NODE: '1' }
++          }
++        }
++      },
++      null,
++      2
++    )
++  )
 +}
 +
 +export function stopMcpServer(): void {
 +  server?.close()
 +  server = null
++  writeInfo = null
++}
++
++/** 시험용 — job 기록과 업데이트 진행을 비운다 */
++export function resetMcpState(): void {
++  reports.clear()
++  updateJob = null
 +}
 +
 +/** 시험용 — 임시 폴더 안을 비운다 */
@@ -5812,10 +6133,10 @@ index 0000000000000000000000000000000000000000..bf96f89514d5cb17f3b53d44f80c2a0a
 +}
 diff --git a/src/main/custom/top-set.ts b/src/main/custom/top-set.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..85d91bb32db31391de20a9836dd8472a639749e3
+index 0000000000000000000000000000000000000000..3722206d947e880e08bf27bfd5777f3668b83b86
 --- /dev/null
 +++ b/src/main/custom/top-set.ts
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,633 @@
 +import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 +import { cpus } from 'os'
 +import { dirname, extname, isAbsolute, join, resolve } from 'path'
@@ -6275,10 +6596,29 @@ index 0000000000000000000000000000000000000000..85d91bb32db31391de20a9836dd8472a
 + * 감시 폴더의 요청 파일 하나를 처리하고, 옆에 결과 파일(`*.result.json`)을 남긴다.
 + * file은 감시 폴더 기준 상대 경로(`/` 구분)
 + */
++/** [custom] 처리 중인 요청 수 — MCP 업데이트가 끝나길 기다린다 */
++let runningRequests = 0
++export function watchRequestsRunning(): number {
++  return runningRequests
++}
++
 +export async function runWatchRequest(
 +  dir: string,
 +  file: string,
 +  deps: TopSetDeps = {}
++): Promise<WatchRequestEvent> {
++  runningRequests++
++  try {
++    return await runWatchRequestInner(dir, file, deps)
++  } finally {
++    runningRequests--
++  }
++}
++
++async function runWatchRequestInner(
++  dir: string,
++  file: string,
++  deps: TopSetDeps
 +): Promise<WatchRequestEvent> {
 +  const path = join(dir, file)
 +  const event: WatchRequestEvent = { file, ok: false, exports: [], errors: [] }
@@ -7004,7 +7344,7 @@ index 7e02c46492ba14bc70eed22d1170156fbef9ba83..d955501aa88188b487bd79b23e72047c
      enabled: getSetting('gen_delay_random_enabled') === '1',
      minusMs: Number.isFinite(savedDelayMinus) ? savedDelayMinus : 0,
 diff --git a/src/main/ipc.ts b/src/main/ipc.ts
-index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25dbdd951dc 100644
+index a4f58395a2cae0e254fedaed86ad518faf584339..34ba9a0448c1ee0e2c2f8dd33b750eced0d30440 100644
 --- a/src/main/ipc.ts
 +++ b/src/main/ipc.ts
 @@ -102,11 +102,20 @@ import {
@@ -7092,7 +7432,16 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
  import {
    listPromptPresets,
    createPromptPreset,
-@@ -188,10 +254,11 @@ import {
+@@ -160,7 +226,7 @@ import {
+   listRecoverableBackups,
+   restoreRecoverableBackup
+ } from './backup/recovery'
+-import { startUpdateDownload } from './updater'
++import { startUpdateDownload, updateControl } from './updater'
+ import { countPromptTokens } from './nai/token-counter'
+ import {
+   addRefImages,
+@@ -188,10 +254,12 @@ import {
    scenesRoot
  } from './images/storage'
  import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'fs'
@@ -7101,11 +7450,12 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
  import sharp from './sharp'
  import { verifyToken } from './nai/client'
  import { t } from './i18n'
-+import { recordMcpReport, startMcpServer } from './custom/mcp-server'
++import { recordMcpReport, setMcpBridgeRuntime, startMcpServer } from './custom/mcp-server'
++import { prepareBridgeRuntime } from './custom/mcp-runtime'
  import {
    catchTokenStoreLock,
    lockedTokenStoreResult,
-@@ -320,6 +387,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -320,6 +388,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        reason: 'added',
        label: account.label
      })
@@ -7113,7 +7463,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
      return { ...result, accountId: account.id, label: account.label }
    })
    handle('nai:setActiveAccount', async ({ id }) => {
-@@ -350,6 +418,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -350,6 +419,7 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
        () => {
          const activeId = deleteNaiAccount(id)
          broadcast('nai:accountChanged', { accountId: activeId, reason: 'deleted' })
@@ -7121,7 +7471,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
          return { activeId, locked: false, lockReason: null }
        },
        (lockReason) => ({ activeId: null, locked: true, lockReason })
-@@ -556,9 +625,22 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -556,9 +626,22 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
      }, 600)
      return { restarting: true as const }
    })
@@ -7146,7 +7496,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
    handle('scenes:update', ({ id, patch }) => {
      updateScene(id, patch)
    })
-@@ -566,6 +648,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -566,6 +649,12 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    handle('scenes:delete', ({ id }) => {
      deleteScene(id)
    })
@@ -7159,7 +7509,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
    handle('scenes:reorder', ({ ids }) => {
      reorderScenes(ids)
    })
-@@ -645,7 +733,166 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -645,7 +734,166 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
  
    handle('scenes:exportJson', async ({ presetId }) => ({ saved: await exportScenesJson(presetId) }))
    handle('scenes:importJson', ({ presetId }) => importScenesJson(presetId))
@@ -7326,7 +7676,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
  
    handle('settings:get', ({ key }) => ({ value: getSetting(key) }))
    handle('settings:set', ({ key, value }) => {
-@@ -731,19 +978,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -731,19 +979,36 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
      if (isUnderImagesRoot(filePath)) shell.showItemInFolder(filePath)
    })
  
@@ -7367,7 +7717,7 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
      else copyFileSync(filePath, result.filePath)
      return { saved: true }
    })
-@@ -1125,6 +1389,29 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
+@@ -1125,6 +1390,42 @@ export function registerIpcHandlers(ctx: { dbVersion: number; queue: GenerationQ
    })
  
    bindSceneReservationRecovery(ctx.queue, () => broadcast('scenes:reservationsChanged', {}))
@@ -7394,8 +7744,21 @@ index a4f58395a2cae0e254fedaed86ad518faf584339..4cf2c39b5db72f2e6962422e818ff25d
 +      broadcast('custom:mcpGenerate', { file, groups, ...(waitForSlot ? { waitForSlot } : {}) }),
 +    // 화면만 새로 읽게 — 생성은 MCP가 따로 맡긴다 (자동 생성 스위치로 두 번 뽑지 않게)
 +    imported: (event) => broadcast('custom:watchImported', { ...event, file: 'MCP', sceneIds: [] }),
-+    requestDone: (event) => broadcast('custom:watchRequestDone', event)
++    requestDone: (event) => broadcast('custom:watchRequestDone', event),
++    update: updateControl(),
++    busy: () => (isAutoCensorRunning() ? '딸깍 검열 중' : null)
 +  })
++  // [custom] 다리를 설치 폴더 밖 사본으로 — 업데이트 설치기가 다리를 끄지 않게 (Windows 설치판)
++  if (app.isPackaged)
++    void prepareBridgeRuntime({
++      userData: app.getPath('userData'),
++      execPath: process.execPath,
++      bridgePath: join(app.getAppPath(), 'resources', 'nais3-mcp-bridge.cjs').replace(
++        /app\.asar([\\/])/,
++        'app.asar.unpacked$1'
++      ),
++      stamp: process.versions.electron
++    }).then(setMcpBridgeRuntime)
  }
 diff --git a/src/main/nai/anlas-guard.ts b/src/main/nai/anlas-guard.ts
 index 9433dfb9a60c3b3e22ea8ca68f8755c45fec72f8..afa4ec33058509357e93e8082cfbe30c84889577 100644
@@ -9140,7 +9503,7 @@ index 91ee369a1a75733cfef4c421b6ca3ceec9c9cfc5..900b1dc4d5c5363e84e6a9dad334702b
  
  type ZipEntry = { file_path: string; name: string }
 diff --git a/src/main/updater.ts b/src/main/updater.ts
-index 66b3774989935f9fbd754b7a516f070853e003be..c83cc7b9cd3ee9aa27b38bfd1dfc407ea827ee08 100644
+index 66b3774989935f9fbd754b7a516f070853e003be..ed5e8760742f9fd8f97072b31afafb8bd9d2f22a 100644
 --- a/src/main/updater.ts
 +++ b/src/main/updater.ts
 @@ -8,6 +8,7 @@ import { basename, join, resolve } from 'path'
@@ -9151,29 +9514,164 @@ index 66b3774989935f9fbd754b7a516f070853e003be..c83cc7b9cd3ee9aa27b38bfd1dfc407e
  
  // electron-updater는 CJS — ESM에서 named import가 깨질 수 있어 default에서 구조분해
  const { autoUpdater } = electronUpdater
-@@ -44,10 +45,21 @@ export function setupUpdater(): void {
-   autoUpdater.on('download-progress', (p) => {
-     broadcast('update:status', { state: 'downloading', percent: Math.round(p.percent) })
+@@ -34,22 +35,36 @@ export function setupUpdater(): void {
+ 
+   autoUpdater.autoDownload = false
+   autoUpdater.autoInstallOnAppQuit = true
++  winUpdaterReady = true
+ 
+   autoUpdater.on('update-available', (info) => {
+-    broadcast('update:status', { state: 'available', version: info.version })
++    latestVersion = info.version
++    if (!installMode) broadcast('update:status', { state: 'available', version: info.version })
++    // [custom] 새 판은 뒤에서 미리 받아 둔다 — 받은 뒤 끌 때 설치(autoInstallOnAppQuit)되고, 버튼·MCP는 바로 설치
++    void downloadInBackground()
    })
-+  let downloaded = false
-   autoUpdater.on('update-downloaded', () => {
-+    downloaded = true
-     broadcast('update:status', { state: 'downloaded' })
-     // 자동 진행 — 잠깐 상태를 보여준 뒤 재시작 설치
+   autoUpdater.on('update-not-available', () => {
+     broadcast('update:status', { state: 'none' })
+   })
+   autoUpdater.on('download-progress', (p) => {
+-    broadcast('update:status', { state: 'downloading', percent: Math.round(p.percent) })
++    // 뒤에서 받는 중에는 버튼을 그대로 두고, 설치를 부탁받았을 때만 진행률을 보인다
++    if (installMode)
++      broadcast('update:status', { state: 'downloading', percent: Math.round(p.percent) })
+   })
+-  autoUpdater.on('update-downloaded', () => {
+-    broadcast('update:status', { state: 'downloaded' })
+-    // 자동 진행 — 잠깐 상태를 보여준 뒤 재시작 설치
 -    setTimeout(() => autoUpdater.quitAndInstall(), 1200)
-+    // [custom] Claude 앱이 띄운 MCP 다리(NAIS3.exe)가 실행 파일을 잡고 있으면 설치기가 덮어쓰지 못한다
-+    setTimeout(() => {
-+      stopMcpBridges(app.getPath('userData'))
-+      // 다리가 표시를 보고 끝날 시간(1초마다 봄)을 준다
-+      setTimeout(() => autoUpdater.quitAndInstall(), 2500)
-+    }, 1200)
++  autoUpdater.on('update-downloaded', (info) => {
++    downloaded = true
++    latestVersion = info.version
++    if (installMode) installNow(installMode)
++    else broadcast('update:status', { state: 'ready', version: info.version })
 +  })
 +  // [custom] 받아 둔 업데이트를 끌 때 설치하는 길도 같다
 +  app.on('before-quit', () => {
 +    if (downloaded) stopMcpBridges(app.getPath('userData'))
    })
    autoUpdater.on('error', (err) => {
++    downloading = null
++    if (!installMode) return // 뒤에서 받다 실패 — 조용히 넘어가고 버튼은 그대로
++    installMode = null
      broadcast('update:status', { state: 'error', message: err?.message ?? String(err) })
+   })
+ 
+@@ -58,21 +73,110 @@ export function setupUpdater(): void {
+   })
+   setInterval(
+     () => {
+-      void autoUpdater.checkForUpdates().catch(() => {})
++      if (!installMode) void autoUpdater.checkForUpdates().catch(() => {})
+     },
+     6 * 60 * 60 * 1000
+   )
+ }
+ 
++// ─── [custom] 뒤에서 받기·바로 설치 (Windows) ─────────────────────────
++
++let winUpdaterReady = false
++let latestVersion: string | null = null
++let downloaded = false
++let downloading: Promise<unknown> | null = null
++/** 설치를 부탁받음 — button: 타이틀바·설정 버튼, mcp: Claude가 nais_update로 */
++let installMode: 'button' | 'mcp' | null = null
++
++function downloadInBackground(): Promise<unknown> {
++  if (downloaded) return Promise.resolve()
++  if (!downloading)
++    downloading = autoUpdater.downloadUpdate().then(
++      (files) => {
++        downloaded = true
++        return files
++      },
++      (err: unknown) => {
++        downloading = null
++        throw err
++      }
++    )
++  return downloading.catch(() => undefined)
++}
++
++/** 받아 둔 판을 설치하고 다시 켠다 */
++function installNow(mode: 'button' | 'mcp'): void {
++  broadcast('update:status', { state: 'downloaded', version: latestVersion ?? undefined })
++  // 자동 진행 — 잠깐 상태를 보여준 뒤 재시작 설치
++  // [custom] Claude 앱이 띄운 MCP 다리(NAIS3.exe)가 실행 파일을 잡고 있으면 설치기가 덮어쓰지 못한다
++  setTimeout(() => {
++    stopMcpBridges(app.getPath('userData'))
++    // 다리가 표시를 보고 끝날 시간(1초마다 봄)을 준다.
++    // MCP는 창 없이 설치하고 다시 켠다 (버튼은 전처럼 설치 진행 창을 보인다)
++    setTimeout(
++      () =>
++        mode === 'mcp' ? autoUpdater.quitAndInstall(true, true) : autoUpdater.quitAndInstall(),
++      2500
++    )
++  }, 1200)
++}
++
++function startInstall(mode: 'button' | 'mcp'): void {
++  if (installMode) return
++  installMode = mode
++  if (downloaded) return installNow(mode)
++  broadcast('update:status', { state: 'downloading', percent: 0 })
++  void downloadInBackground()
++}
++
++export interface UpdateState {
++  current: string
++  latest: string | null
++  available: boolean
++  downloaded: boolean
++  installing: boolean
++}
++
++/** [custom] MCP용 — 지금 판과 새 판 (Windows 패키징 앱에서만) */
++export function updateControl():
++  | {
++      check: () => Promise<UpdateState>
++      download: () => Promise<void>
++      install: () => void
++    }
++  | undefined {
++  if (!app.isPackaged || process.platform !== 'win32') return undefined
++  const state = (): UpdateState => ({
++    current: app.getVersion(),
++    latest: latestVersion,
++    available: latestVersion !== null && isNewer(latestVersion, app.getVersion()),
++    downloaded,
++    installing: installMode !== null
++  })
++  return {
++    check: async () => {
++      if (!winUpdaterReady) return state()
++      if (!installMode) {
++        const result = await autoUpdater.checkForUpdates()
++        if (result?.updateInfo?.version) latestVersion = result.updateInfo.version
++      }
++      return state()
++    },
++    download: async () => {
++      if (!downloaded) await downloadInBackground()
++      if (!downloaded) throw new Error('업데이트를 받지 못했습니다')
++    },
++    install: () => startInstall('mcp')
++  }
++}
++
+ /** 다운로드 시작 (타이틀바/설정 버튼 클릭) */
+ export function startUpdateDownload(): void {
+   if (process.platform === 'darwin') {
+     void downloadAndInstallMac()
+     return
+   }
+-  void autoUpdater.downloadUpdate().catch((err) => {
+-    broadcast('update:status', { state: 'error', message: err?.message ?? String(err) })
+-  })
++  startInstall('button')
+ }
+ 
+ // ─── macOS 커스텀 업데이터 ───────────────────────────────────────────
 diff --git a/src/renderer/src/App.tsx b/src/renderer/src/App.tsx
 index 210b4ad8e6408d42543b04d7a1c2128aaccd691c..1bd71c26e52a8c5c9cab0875c511b3098fc27227 100644
 --- a/src/renderer/src/App.tsx
@@ -16768,7 +17266,7 @@ index c18d97d42c36e14ad4959eb7d24c53e997bac312..5c899129b0df75b8c2134fd5c0801e1d
            >
              {req?.confirmLabel}
 diff --git a/src/renderer/src/components/titlebar.tsx b/src/renderer/src/components/titlebar.tsx
-index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc0896417ff6 100644
+index 8d8c74d59b9ad60fb60c626cc98add1055086e24..e0a196c3659416c3ca0337548a3538948fc99570 100644
 --- a/src/renderer/src/components/titlebar.tsx
 +++ b/src/renderer/src/components/titlebar.tsx
 @@ -1,10 +1,10 @@
@@ -16793,7 +17291,26 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
  import { ThemeToggle } from './theme-toggle'
  
  const isMac = typeof navigator !== 'undefined' && navigator.platform.toLowerCase().includes('mac')
-@@ -78,7 +81,7 @@ function UpdateButton(): React.JSX.Element | null {
+@@ -56,6 +59,18 @@ function UpdateButton(): React.JSX.Element | null {
+       </BarButton>
+     )
+   }
++  // [custom] 뒤에서 받아 둠 — 누르면 바로 설치, 안 누르면 끌 때 설치
++  if (status === 'ready') {
++    return (
++      <BarButton
++        onClick={start}
++        className="text-accent-ink hover:text-accent-ink"
++        title={t('ui.customUpdateReadyValue', version ?? '')}
++      >
++        <Download size={15} />
++      </BarButton>
++    )
++  }
+   if (status === 'downloading') {
+     return (
+       <BarButton
+@@ -78,7 +93,7 @@ function UpdateButton(): React.JSX.Element | null {
  }
  
  /** Anlas 잔액 + 예상 소모(-N). 토큰 미설정(잔액 없음)이면 표시하지 않음 */
@@ -16802,7 +17319,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
    balance,
    cost
  }: {
-@@ -89,13 +92,8 @@ function AnlasChips({
+@@ -89,13 +104,8 @@ function AnlasChips({
    if (balance === null) return null
    return (
      <div className="no-drag mx-1 flex items-center gap-1">
@@ -16818,7 +17335,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
        {cost > 0 && (
          <span
            className="rounded-md bg-danger px-2 py-0.5 font-mono text-[11.5px] font-medium text-on-danger"
-@@ -108,7 +106,7 @@ function AnlasChips({
+@@ -108,7 +118,7 @@ function AnlasChips({
    )
  }
  
@@ -16827,7 +17344,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
    const t = useT()
    const usage = useGenerationStore((s) => s.opusUsage)
    const subscriptionTier = useGenerationStore((s) => s.subscriptionTier)
-@@ -231,6 +229,18 @@ function PanelToggle({ side }: { side: 'left' | 'right' }): React.JSX.Element {
+@@ -231,6 +241,18 @@ function PanelToggle({ side }: { side: 'left' | 'right' }): React.JSX.Element {
    )
  }
  
@@ -16846,7 +17363,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
  /** 개발 서버로 띄운 창임을 표시 (배포 빌드엔 없음) */
  function DevBadge(): React.JSX.Element | null {
    if (!import.meta.env.DEV) return null
-@@ -378,6 +388,8 @@ export function Titlebar(): React.JSX.Element {
+@@ -378,6 +400,8 @@ export function Titlebar(): React.JSX.Element {
        {isMac && <OpusUsageChip />}
        {isMac && <AnlasChips balance={anlasBalance} cost={anlasCost} />}
  
@@ -16856,7 +17373,7 @@ index 8d8c74d59b9ad60fb60c626cc98add1055086e24..3970bb81c385bbf9e8d61b43a4bbfc08
        {isMac && (
          <div className="no-drag mx-0.5">
 diff --git a/src/renderer/src/components/token-dialog.tsx b/src/renderer/src/components/token-dialog.tsx
-index fd595486e74936f926b014ebbdd70efcced84386..a5d120f1ebaf85f0ea2aa75fcbc14a938bbc70d3 100644
+index fd595486e74936f926b014ebbdd70efcced84386..d884a687102d0efe56282d5d83537d5afa028817 100644
 --- a/src/renderer/src/components/token-dialog.tsx
 +++ b/src/renderer/src/components/token-dialog.tsx
 @@ -25,7 +25,7 @@ import {
@@ -17070,6 +17587,22 @@ index fd595486e74936f926b014ebbdd70efcced84386..a5d120f1ebaf85f0ea2aa75fcbc14a93
                    } · ${formatOpusUsageRefill(opusUsage, t)}`
                  : formatOpusUsageRefill(opusUsage, t)
                : t('ui.checkingUsage')}
+@@ -1179,6 +1296,15 @@ function AboutSection(): React.JSX.Element {
+           <Button variant="accent" className="gap-1.5" onClick={startUpdate}>
+             <Download size={14} /> {t('ui.updateToVersionValue', updateVersion ?? '')}
+           </Button>
++        ) : updateStatus === 'ready' ? (
++          <div className="flex flex-col items-start gap-1">
++            <Button variant="accent" className="gap-1.5" onClick={startUpdate}>
++              <Download size={14} /> {t('ui.updateToVersionValue', updateVersion ?? '')}
++            </Button>
++            <span className="text-[12px] text-faint">
++              {t('ui.customUpdateReadyShort', updateVersion ?? '')}
++            </span>
++          </div>
+         ) : updateStatus === 'downloading' ? (
+           <span className="text-[12px] text-accent-ink">
+             {t('ui.downloadingUpdateValue', updatePercent)}
 diff --git a/src/renderer/src/components/tool-page.tsx b/src/renderer/src/components/tool-page.tsx
 index 4bb1457fe30478fce84be6b96630f18e833526cc..be9eaf18051842cda52e97d5d8b516d068d5156f 100644
 --- a/src/renderer/src/components/tool-page.tsx
@@ -22239,7 +22772,7 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072f1acb6e1 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..c9a0ed315367e4bfe42438dd283be4e175d2e6d2 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
 @@ -104,6 +104,11 @@ export const EN = {
@@ -22254,7 +22787,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
    'ui.finishPositionEditing': 'Done',
    'ui.positionGridCount': 'Number of {0}',
    'ui.decreaseBatchCount': 'Decrease batch count',
-@@ -180,6 +185,364 @@ export const EN = {
+@@ -180,6 +185,366 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -22551,6 +23084,8 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
 +  'ui.customAutoCensorTagsValue': 'Target tags: {0}',
 +  'ui.customAutoCensorChangeTags': 'Change target tags',
 +  'ui.customTopSetBadChangedSinceValue': 'Cannot read the changedSince time: {0}',
++  'ui.customUpdateReadyValue': 'Update {0} downloaded — install and restart now (installs on quit)',
++  'ui.customUpdateReadyShort': 'Update {0} is ready — it installs when you quit',
 +  'ui.customCensorBlobNone': 'No paint to erase here — click on a painted area',
 +  'ui.customScenePreview': 'Preview',
 +  'ui.customScenePreviewHint':
@@ -22619,7 +23154,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +682,7 @@ export const EN = {
+@@ -319,6 +684,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -22627,7 +23162,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
    'ui.anlasPaidReasonCharacterReference': 'character reference',
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
-@@ -423,6 +787,11 @@ export const EN = {
+@@ -423,6 +789,11 @@ export const EN = {
    'ui.referenceTypeOutfit': 'Outfit',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': 'Prefer same outfit',
@@ -22639,7 +23174,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
    'ui.outfitReferenceUnsupported':
      "This model doesn't support Outfit references, so this one is skipped when generating.",
    'ui.encodesOnGenerate2AnlasCachedAfterward': 'Encodes on generate (2 Anlas, cached afterward)',
-@@ -676,6 +1045,8 @@ export const EN = {
+@@ -676,6 +1047,8 @@ export const EN = {
    'ui.directorAnalyze': 'Analyze',
    'ui.directorSelectTool': 'Pick a tool (double-click to run it right away)',
    'ui.directorOpenImageFirst': 'Open an image first',
@@ -22648,7 +23183,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
    'ui.directorInstantRun': 'Run director tools instantly',
    'ui.directorInstantRunHint':
      'A single click runs the tool (off: pick a tool, then press the button)',
-@@ -994,5 +1365,6 @@ export const EN = {
+@@ -994,5 +1367,6 @@ export const EN = {
    'ui.onboardingPromptSingleHint': 'All tags in one place.',
    'ui.onboardingPromptSplit': 'Three boxes',
    'ui.onboardingPromptSplitHint': 'Keep your usual tags fixed and edit only what changes.',
@@ -22657,7 +23192,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..1df65cb954e9327d84f04ea51413d072
 +  'ui.shortcutAlreadyInUse': 'Shortcut already assigned to "{0}"'
  } as const satisfies MessageCatalog
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b3cc6eddc 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..071e95657c228cc40d85723093493d43d82224d3 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
 @@ -102,6 +102,11 @@ export const KO = {
@@ -22672,7 +23207,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
    'ui.finishPositionEditing': '위치 편집 완료',
    'ui.positionGridCount': '{0} 개수',
    'ui.decreaseBatchCount': '배치 수 감소',
-@@ -178,6 +183,353 @@ export const KO = {
+@@ -178,6 +183,355 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -22959,6 +23494,8 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
 +  'ui.customAutoCensorTagsValue': '대상 태그: {0}',
 +  'ui.customAutoCensorChangeTags': '대상 태그 바꾸기',
 +  'ui.customTopSetBadChangedSinceValue': 'changedSince 시각을 읽을 수 없습니다: {0}',
++  'ui.customUpdateReadyValue': '새 버전 {0} 받아 둠 — 지금 설치하고 다시 켜기 (끌 때 자동 설치)',
++  'ui.customUpdateReadyShort': '새 버전 {0} 준비됨 — 끌 때 설치돼요',
 +  'ui.customCensorBlobNone': '지울 칠이 없습니다 — 칠한 자리를 눌러 주세요',
 +  'ui.customScenePreview': '미리보기',
 +  'ui.customScenePreviewHint':
@@ -23026,7 +23563,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +665,7 @@ export const KO = {
+@@ -313,6 +667,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -23034,7 +23571,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
    'ui.anlasPaidReasonCharacterReference': '캐릭터 레퍼런스',
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
-@@ -415,6 +768,11 @@ export const KO = {
+@@ -415,6 +770,11 @@ export const KO = {
    'ui.referenceTypeOutfit': '의상',
    'ui.referenceTypeDelta': '델타',
    'ui.preferSameOutfit': '같은 의상 우선',
@@ -23046,7 +23583,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
    'ui.outfitReferenceUnsupported': '이 모델은 의상 레퍼런스를 지원하지 않아 생성 시 빠집니다.',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '생성 시 인코딩 (2 Anlas, 이후 캐시)',
    'ui.metadataVibeValue': '메타데이터 바이브 {0}',
-@@ -664,6 +1022,7 @@ export const KO = {
+@@ -664,6 +1024,7 @@ export const KO = {
    'ui.directorAnalyze': '분석하기',
    'ui.directorSelectTool': '툴을 골라 주세요 (더블클릭하면 바로 실행)',
    'ui.directorOpenImageFirst': '먼저 이미지를 열어 주세요',
@@ -23054,7 +23591,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
    'ui.directorInstantRun': '디렉터 툴 즉시 실행',
    'ui.directorInstantRunHint': '툴을 한 번 클릭하면 바로 실행 (끄면 고른 뒤 버튼으로 실행)',
    'ui.back': '뒤로',
-@@ -973,7 +1332,8 @@ export const KO = {
+@@ -973,7 +1334,8 @@ export const KO = {
    'ui.onboardingPromptSingleHint': '모든 태그를 한곳에 씁니다.',
    'ui.onboardingPromptSplit': '세 칸',
    'ui.onboardingPromptSplitHint': '자주 쓰는 태그는 고정해 두고 바꿀 부분만 고칩니다.',
@@ -23065,7 +23602,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..9ae9e7c42f5f6783fc22b3d8567f266b
  
  export type MessageId = keyof typeof KO
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb416757ab4e 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..417b434dc046d91a23b38ded821a6d27aee432e2 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
 @@ -101,6 +101,11 @@ export const ZH_CN = {
@@ -23080,7 +23617,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
    'ui.finishPositionEditing': '完成位置编辑',
    'ui.positionGridCount': '{0}数',
    'ui.decreaseBatchCount': '减少批次数量',
-@@ -176,6 +181,340 @@ export const ZH_CN = {
+@@ -176,6 +181,342 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -23356,6 +23893,8 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
 +  'ui.customAutoCensorTagsValue': '目标标签：{0}',
 +  'ui.customAutoCensorChangeTags': '更改目标标签',
 +  'ui.customTopSetBadChangedSinceValue': '无法读取 changedSince 时间：{0}',
++  'ui.customUpdateReadyValue': '已下载更新 {0} — 立即安装并重启（退出时自动安装）',
++  'ui.customUpdateReadyShort': '更新 {0} 已就绪 — 退出时安装',
 +  'ui.customCensorBlobNone': '这里没有可擦除的涂抹 — 请点击涂抹处',
 +  'ui.customScenePreview': '预览',
 +  'ui.customScenePreviewHint':
@@ -23421,7 +23960,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +649,7 @@ export const ZH_CN = {
+@@ -310,6 +651,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -23429,7 +23968,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
    'ui.anlasPaidReasonCharacterReference': '角色参考',
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
-@@ -412,6 +752,11 @@ export const ZH_CN = {
+@@ -412,6 +754,11 @@ export const ZH_CN = {
    'ui.referenceTypeOutfit': '服装',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': '优先相同服装',
@@ -23441,7 +23980,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
    'ui.outfitReferenceUnsupported': '此模型不支持服装参考，生成时将跳过此参考。',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '生成时编码（2 Anlas，之后缓存）',
    'ui.metadataVibeValue': '元数据氛围传递 {0}',
-@@ -656,6 +1001,7 @@ export const ZH_CN = {
+@@ -656,6 +1003,7 @@ export const ZH_CN = {
    'ui.directorAnalyze': '分析',
    'ui.directorSelectTool': '请选择工具（双击可直接执行）',
    'ui.directorOpenImageFirst': '请先打开图片',
@@ -23449,7 +23988,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
    'ui.directorInstantRun': '导演工具即时执行',
    'ui.directorInstantRunHint': '单击工具即直接执行（关闭时选择后点击按钮执行）',
    'ui.back': '后退',
-@@ -958,5 +1304,6 @@ export const ZH_CN = {
+@@ -958,5 +1306,6 @@ export const ZH_CN = {
    'ui.onboardingPromptSingleHint': '所有标签写在一处。',
    'ui.onboardingPromptSplit': '三个框',
    'ui.onboardingPromptSplitHint': '常用标签固定下来，只改需要变化的部分。',
@@ -23458,7 +23997,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..15e513c7aa6afb369d34bdd251d7fb41
 +  'ui.shortcutAlreadyInUse': '该快捷键已分配给“{0}”'
  } satisfies MessageCatalog
 diff --git a/src/shared/types.ts b/src/shared/types.ts
-index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..6eb1cd141c0e905ac786be97ea324cbfcf9bdc13 100644
+index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..db32e0c063de5bf316bb2ca27e59b8ddf654255e 100644
 --- a/src/shared/types.ts
 +++ b/src/shared/types.ts
 @@ -1,3 +1,4 @@
@@ -24175,6 +24714,16 @@ index a900f71b8301f7f6493e7a9bebdb0d19c801f6ff..6eb1cd141c0e905ac786be97ea324cbf
    /** 단축키로 앱 화면 배율이 바뀜 */
    'window:zoomChanged': { factor: number }
    /** 바이브 인코딩 완료 — 카드의 인코딩 표시 갱신용 */
+@@ -967,7 +1574,8 @@ export interface IpcEventMap {
+   'images:removeBackgroundFreeProgress': FreeBgRemovalProgress
+   /** 자동 업데이트 상태 (GitHub release) */
+   'update:status': {
+-    state: 'available' | 'none' | 'downloading' | 'downloaded' | 'error'
++    /** [custom] ready: 뒤에서 받아 둠 — 끌 때 설치, 버튼을 누르면 바로 설치 */
++    state: 'available' | 'none' | 'downloading' | 'downloaded' | 'ready' | 'error'
+     version?: string
+     percent?: number
+     message?: string
 diff --git a/tests/anlas.test.ts b/tests/anlas.test.ts
 index eb8976756a23f100620dc038d44d8494d6acc4a8..ca70f01d56740bcea840031d84f8f78cdf3fd41b 100644
 --- a/tests/anlas.test.ts
@@ -27289,14 +27838,100 @@ index 0000000000000000000000000000000000000000..72332acc87ee3c51060777ff6fa7e041
 +    }
 +  })
 +})
+diff --git a/tests/custom-mcp-runtime.test.ts b/tests/custom-mcp-runtime.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..854ae613d42ba5c23a156dfbc75673f0dfef5c2c
+--- /dev/null
++++ b/tests/custom-mcp-runtime.test.ts
+@@ -0,0 +1,72 @@
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
++import { tmpdir } from 'os'
++import { join } from 'path'
++import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++import { prepareBridgeRuntime, runtimeDir } from '../src/main/custom/mcp-runtime'
++
++// [custom] MCP 다리용 실행 파일 사본 — 설치 폴더 밖에서 돌아 업데이트 설치기가 끄지 않게
++let root = ''
++let app = ''
++let userData = ''
++beforeEach(() => {
++  root = mkdtempSync(join(tmpdir(), 'nais3-mcp-runtime-'))
++  app = join(root, 'app')
++  userData = join(root, 'user')
++  mkdirSync(join(app, 'locales'), { recursive: true })
++  mkdirSync(join(app, 'resources'), { recursive: true })
++  writeFileSync(join(app, 'NAIS3.exe'), 'exe-1')
++  writeFileSync(join(app, 'ffmpeg.dll'), 'dll')
++  writeFileSync(join(app, 'icudtl.dat'), 'icu')
++  writeFileSync(join(app, 'v8_context_snapshot.bin'), 'v8')
++  writeFileSync(join(app, 'resources.pak'), 'pak')
++  writeFileSync(join(app, 'locales', 'ko.pak'), 'ko')
++  writeFileSync(join(app, 'resources', 'bridge.cjs'), 'bridge-1')
++})
++afterEach(() => rmSync(root, { recursive: true, force: true }))
++
++const options = (stamp = '45.3.0'): Parameters<typeof prepareBridgeRuntime>[0] => ({
++  userData,
++  execPath: join(app, 'NAIS3.exe'),
++  bridgePath: join(app, 'resources', 'bridge.cjs'),
++  stamp,
++  platform: 'win32'
++})
++
++describe('custom: MCP bridge runtime copy', () => {
++  it('copies the executable, its runtime files and the bridge outside the install folder', async () => {
++    const runtime = await prepareBridgeRuntime(options())
++    const dir = runtimeDir(userData)
++    expect(runtime).toEqual({
++      command: join(dir, 'nais3-mcp.exe'),
++      bridge: join(dir, 'nais3-mcp-bridge.cjs')
++    })
++    expect(readFileSync(runtime!.command, 'utf8')).toBe('exe-1')
++    expect(readFileSync(runtime!.bridge, 'utf8')).toBe('bridge-1')
++    for (const name of ['ffmpeg.dll', 'icudtl.dat', 'v8_context_snapshot.bin'])
++      expect(statSync(join(dir, name)).isFile()).toBe(true)
++    expect(() => statSync(join(dir, 'resources.pak'))).toThrow()
++    expect(() => statSync(join(dir, 'locales'))).toThrow()
++  })
++
++  it('keeps the copy for the same Electron and refreshes only the bridge', async () => {
++    await prepareBridgeRuntime(options())
++    writeFileSync(join(app, 'NAIS3.exe'), 'exe-2')
++    writeFileSync(join(app, 'resources', 'bridge.cjs'), 'bridge-2')
++    const same = await prepareBridgeRuntime(options())
++    expect(readFileSync(same!.command, 'utf8')).toBe('exe-1')
++    expect(readFileSync(same!.bridge, 'utf8')).toBe('bridge-2')
++
++    const next = await prepareBridgeRuntime(options('46.0.0'))
++    expect(readFileSync(next!.command, 'utf8')).toBe('exe-2')
++  })
++
++  it('does nothing outside Windows', async () => {
++    expect(await prepareBridgeRuntime({ ...options(), platform: 'linux' })).toBeNull()
++  })
++
++  it('falls back to the install folder when the copy cannot be made', async () => {
++    expect(
++      await prepareBridgeRuntime({ ...options(), execPath: join(root, 'missing', 'NAIS3.exe') })
++    ).toBeNull()
++  })
++})
 diff --git a/tests/custom-mcp.integration.ts b/tests/custom-mcp.integration.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b99df0e1d4
+index 0000000000000000000000000000000000000000..4c2ef6eee5f8415ee6cc3f400a5bdda1b9885c57
 --- /dev/null
 +++ b/tests/custom-mcp.integration.ts
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,580 @@
 +import { spawn } from 'child_process'
-+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
++import {
++  copyFileSync,
++  existsSync,
++  mkdirSync,
++  mkdtempSync,
++  readFileSync,
++  rmSync,
++  writeFileSync
++} from 'fs'
 +import { request } from 'http'
 +import { tmpdir } from 'os'
 +import { join, resolve } from 'path'
@@ -27304,6 +27939,8 @@ index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b9
 +import {
 +  mcpInfoPath,
 +  recordMcpReport,
++  resetMcpState,
++  setMcpBridgeRuntime,
 +  startMcpServer,
 +  stopMcpBridges,
 +  stopMcpServer
@@ -27338,11 +27975,12 @@ index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b9
 +})
 +afterEach(() => {
 +  stopMcpServer()
++  resetMcpState()
 +  closeDb()
 +  rmSync(environment.directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 +})
 +
-+async function start(): Promise<string> {
++async function start(extra: Partial<Parameters<typeof startMcpServer>[0]> = {}): Promise<string> {
 +  startMcpServer({
 +    userData: environment.directory,
 +    execPath: process.execPath,
@@ -27352,7 +27990,8 @@ index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b9
 +    generate: (file, groups, waitForSlot) =>
 +      generated.push({ file, groups, waitForSlot, sceneIds: groups.flatMap((g) => g.sceneIds) }),
 +    imported: () => undefined,
-+    requestDone: (event) => requested.push(event)
++    requestDone: (event) => requested.push(event),
++    ...extra
 +  })
 +  const info = mcpInfoPath(environment.directory)
 +  await vi.waitFor(() => expect(existsSync(info)).toBe(true))
@@ -27372,9 +28011,9 @@ index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b9
 +    buffer += c
 +    let n
 +    while ((n = buffer.indexOf('\n')) >= 0) {
-+      const msg = JSON.parse(buffer.slice(0, n)) as { id: number }
++      const msg = JSON.parse(buffer.slice(0, n)) as { id?: number }
 +      buffer = buffer.slice(n + 1)
-+      answers.set(msg.id, msg)
++      if (msg.id !== undefined) answers.set(msg.id, msg)
 +    }
 +  })
 +  for (const m of messages) child.stdin.write(JSON.stringify(m) + '\n')
@@ -27764,6 +28403,102 @@ index 0000000000000000000000000000000000000000..ed835555f182849bc008768d885141b9
 +      expect(answer).toMatchObject({ done: true, generated: 1 })
 +      expect(answer.timedOut).toBeUndefined()
 +      expect(answer.waitedSeconds).toBeGreaterThanOrEqual(1)
++    }
++  )
++
++  it(
++    'updates through MCP only after generation is done, and points Claude at the runtime copy',
++    { timeout: 60_000 },
++    async () => {
++      const queue = { items: [{ state: 'pending', request: {} }], running: true, delayMs: 0 }
++      const calls: string[] = []
++      let latest: string | null = null
++      const info = await start({
++        queueStatus: () => queue as never,
++        updateIdlePollMs: 50,
++        update: {
++          check: async () => ({
++            current: '1.0.33024',
++            latest,
++            available: latest !== null,
++            downloaded: calls.includes('download'),
++            installing: calls.includes('install')
++          }),
++          download: async () => {
++            calls.push('download')
++          },
++          install: () => {
++            calls.push('install')
++          }
++        }
++      })
++      const none = await bridge(info, [call(1, 'nais_update')])
++      expect(json(none.get(1))).toMatchObject({ available: false })
++      expect(calls).toEqual([])
++
++      latest = '1.0.33025'
++      const checked = await bridge(info, [call(1, 'nais_update', { check: true })])
++      expect(json(checked.get(1))).toMatchObject({ available: true, latest: '1.0.33025' })
++      expect(calls).toEqual([])
++
++      const asked = await bridge(info, [call(1, 'nais_update')])
++      expect(json(asked.get(1))).toMatchObject({ job: { busy: '대기열 1장' } })
++      await vi.waitFor(() => expect(calls).toEqual(['download']))
++      await new Promise((r) => setTimeout(r, 300))
++      expect(calls).toEqual(['download']) // 생성이 남아 있으면 설치하지 않는다
++      queue.items = []
++      queue.running = false
++      await vi.waitFor(() => expect(calls).toEqual(['download', 'install']))
++
++      setMcpBridgeRuntime({ command: 'C:/u/nais3-mcp.exe', bridge: 'C:/u/nais3-mcp-bridge.cjs' })
++      const config = JSON.parse(readFileSync(info, 'utf8')).claudeDesktopConfig.nais3
++      expect(config.command).toBe('C:/u/nais3-mcp.exe')
++      expect(config.args[0]).toBe('C:/u/nais3-mcp-bridge.cjs')
++      setMcpBridgeRuntime(null)
++    }
++  )
++
++  it('says it cannot update outside the Windows install', { timeout: 30_000 }, async () => {
++    const info = await start()
++    const answer = await bridge(info, [call(1, 'nais_update')])
++    expect(result(answer.get(1)).isError).toBe(true)
++  })
++
++  it(
++    'keeps the runtime-copy bridge alive through an update and reports new tools',
++    { timeout: 60_000 },
++    async () => {
++      const info = await start()
++      // 사본 이름으로 돌리면 업데이트 표시를 보고도 끝나지 않는다
++      const copy = join(environment.directory, 'nais3-mcp.exe')
++      copyFileSync(process.execPath, copy)
++      stopMcpBridges(environment.directory)
++      const child = spawn(copy, [BRIDGE, info], { stdio: ['pipe', 'pipe', 'inherit'] })
++      const lines: Record<string, unknown>[] = []
++      let buffer = ''
++      child.stdout.setEncoding('utf8')
++      child.stdout.on('data', (c: string) => {
++        buffer += c
++        let n
++        while ((n = buffer.indexOf('\n')) >= 0) {
++          lines.push(JSON.parse(buffer.slice(0, n)) as Record<string, unknown>)
++          buffer = buffer.slice(n + 1)
++        }
++      })
++      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n')
++      await vi.waitFor(() => expect(lines.some((l) => l.id === 1)).toBe(true))
++      await new Promise((r) => setTimeout(r, 1500))
++      expect(child.exitCode).toBeNull()
++
++      // 새 판이 켜져 도구 목록이 바뀜 → 다시 받으라고 알린다
++      const data = JSON.parse(readFileSync(info, 'utf8')) as { tools: { name: string }[] }
++      data.tools.push({ name: 'nais_new_tool' })
++      writeFileSync(info, JSON.stringify(data))
++      await vi.waitFor(
++        () => expect(lines.some((l) => l.method === 'notifications/tools/list_changed')).toBe(true),
++        { timeout: 10_000 }
++      )
++      child.kill()
 +    }
 +  )
 +})
