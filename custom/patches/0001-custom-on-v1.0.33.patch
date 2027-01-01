@@ -9730,10 +9730,10 @@ index 0000000000000000000000000000000000000000..331e7b6b88de47f5c9584b1c2bad3551
 +}
 diff --git a/src/renderer/src/components/custom-censor-stage.tsx b/src/renderer/src/components/custom-censor-stage.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f39a1aca1e
+index 0000000000000000000000000000000000000000..5de9dea7e1be70c475be6c023f53d6387bd01bf9
 --- /dev/null
 +++ b/src/renderer/src/components/custom-censor-stage.tsx
-@@ -0,0 +1,1038 @@
+@@ -0,0 +1,1084 @@
 +import {
 +  Brush,
 +  Eraser,
@@ -9768,6 +9768,7 @@ index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f3
 +  TOLERANCE_DEFAULT,
 +  TOLERANCE_MAX,
 +  TOLERANCE_MIN,
++  eraseBlob,
 +  fitView,
 +  sampleColor,
 +  smartDab,
@@ -10063,6 +10064,9 @@ index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f3
 +          data.data[i] = data.data[i + 1] = data.data[i + 2] = 255
 +        }
 +        c.putImageData(data, 0, 0)
++        // [custom] 전에 칠해 둔 그림(딸깍 자동칠 포함) — Ctrl+Z 한 번이면 칠하기 전으로 돌아가게
++        undo.current = [c.createImageData(canvas.width, canvas.height)]
++        setUndoCount(1)
 +      }
 +    }
 +    fit()
@@ -10105,6 +10109,34 @@ index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f3
 +    if (!data) return
 +    ctx()?.putImageData(data, 0, 0)
 +    setUndoCount(undo.current.length)
++    setLastPick(null)
++    touch()
++  }
++
++  /** [custom] 칠 모두 지우기 (Delete·Backspace) — 되돌리기 한 번이면 돌아온다 */
++  const clearAll = (): void => {
++    const canvas = canvasRef.current
++    const c = ctx()
++    if (!canvas || !c || !sessionRef.current) return
++    pushUndo(snapshot())
++    c.clearRect(0, 0, canvas.width, canvas.height)
++    setLastPick(null)
++    touch()
++  }
++  /** [custom] 덩어리 지우기 (Alt+Shift+누르기, 지우개에서 Alt+누르기) — 누른 칠 덩어리 하나를 통째로 */
++  const eraseBlobAt = (x: number, y: number): void => {
++    const canvas = canvasRef.current
++    const c = ctx()
++    if (!canvas || !c || !sessionRef.current) return
++    const data = c.getImageData(0, 0, canvas.width, canvas.height)
++    const before = new ImageData(new Uint8ClampedArray(data.data), canvas.width, canvas.height)
++    const reach = Math.max(12, Math.round(brushRef.current / 2))
++    if (eraseBlob(data.data, canvas.width, canvas.height, x, y, reach) === 0) {
++      toast(t('ui.customCensorBlobNone'), 'info')
++      return
++    }
++    pushUndo(before)
++    c.putImageData(data, 0, 0)
 +    setLastPick(null)
 +    touch()
 +  }
@@ -10276,6 +10308,12 @@ index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f3
 +  const onPointerDown = (e: React.PointerEvent): void => {
 +    if (!sessionRef.current || (e.button !== 0 && e.button !== 1)) return
 +    const { px, py } = local(e)
++    // [custom] 덩어리 지우기 — Alt+Shift, 또는 지우개를 고른 채 Alt
++    if (e.button === 0 && e.altKey && (e.shiftKey || toolRef.current === 'erase')) {
++      const at = toImage(viewRef.current, px, py)
++      eraseBlobAt(at.x, at.y)
++      return
++    }
 +    const using = toolFor(toolRef.current, {
 +      alt: e.altKey,
 +      shift: e.shiftKey,
@@ -10380,6 +10418,14 @@ index 0000000000000000000000000000000000000000..848af1cdad0290fd1cfb2f3e3af034f3
 +      }
 +      if (!down) return
 +      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') undoOnce()
++      // [custom] Delete·Backspace = 칠 모두 지우기
++      else if (
++        (e.key === 'Delete' || e.key === 'Backspace') &&
++        !e.ctrlKey &&
++        !e.metaKey &&
++        !e.repeat
++      )
++        clearAll()
 +      // D = 딸깍 (한글 자판에서는 ㅇ)
 +      else if (
 +        !e.ctrlKey &&
@@ -17595,10 +17641,10 @@ index 7fa5af8d738f168dfe0f95b160fc162b5a4f90cc..c8f0137e422e64e9ab6a5bb7ac5b8d1f
      </button>
 diff --git a/src/renderer/src/lib/custom-censor.ts b/src/renderer/src/lib/custom-censor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f0c376796062039359076e2bd0d0481b598c70a
+index 0000000000000000000000000000000000000000..efa2a33c4140d9deb4cd88571d3bfcbecc736ea2
 --- /dev/null
 +++ b/src/renderer/src/lib/custom-censor.ts
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,201 @@
 +/**
 + * [custom] 검수 모드의 검열(흰칠) — 화면 계산 (확대·붓 크기·누른 도구).
 + * 그림 좌표 = 원본 픽셀. 화면 좌표 = 작업 칸의 왼쪽 위에서 잰 CSS 픽셀.
@@ -17741,6 +17787,64 @@ index 0000000000000000000000000000000000000000..2f0c376796062039359076e2bd0d0481
 +  if (keys.alt) return 'pick'
 +  if (keys.shift) return 'erase'
 +  return selected
++}
++
++/**
++ * [custom] 덩어리 지우기 — (x, y)에 닿은 칠(알파 > 0) 덩어리 하나를 통째로 지운다 (상하좌우로 이어진 픽셀).
++ * 누른 자리가 칠이 아니면 reach 픽셀 안에서 가장 가까운 칠을 찾는다. 지운 픽셀 수를 돌려준다 (0 = 못 찾음).
++ * rgba = 칠 레이어의 ImageData.data (흰색 + 알파), 제자리에서 바꾼다.
++ */
++export function eraseBlob(
++  rgba: Uint8ClampedArray,
++  width: number,
++  height: number,
++  x: number,
++  y: number,
++  reach = 12
++): number {
++  const alphaAt = (p: number): number => rgba[p * 4 + 3]
++  const cx = Math.round(x)
++  const cy = Math.round(y)
++  let start = -1
++  if (cx >= 0 && cy >= 0 && cx < width && cy < height && alphaAt(cy * width + cx) > 0)
++    start = cy * width + cx
++  else {
++    let best = Infinity
++    for (let dy = -reach; dy <= reach; dy++)
++      for (let dx = -reach; dx <= reach; dx++) {
++        const px = cx + dx
++        const py = cy + dy
++        if (px < 0 || py < 0 || px >= width || py >= height) continue
++        const d = dx * dx + dy * dy
++        if (d > reach * reach || d >= best) continue
++        if (alphaAt(py * width + px) > 0) {
++          best = d
++          start = py * width + px
++        }
++      }
++  }
++  if (start < 0) return 0
++  const stack = [start]
++  rgba[start * 4 + 3] = 0
++  let cleared = 1
++  while (stack.length > 0) {
++    const p = stack.pop()!
++    const px = p % width
++    const py = (p - px) / width
++    const next = [
++      px > 0 ? p - 1 : -1,
++      px < width - 1 ? p + 1 : -1,
++      py > 0 ? p - width : -1,
++      py < height - 1 ? p + width : -1
++    ]
++    for (const q of next)
++      if (q >= 0 && rgba[q * 4 + 3] > 0) {
++        rgba[q * 4 + 3] = 0
++        cleared++
++        stack.push(q)
++      }
++  }
++  return cleared
 +}
 diff --git a/src/renderer/src/lib/custom-folder-groups.ts b/src/renderer/src/lib/custom-folder-groups.ts
 new file mode 100644
@@ -18049,6 +18153,144 @@ index 0000000000000000000000000000000000000000..264b26793d807a2182bab95327ff2d5b
 +  setColor: () => {},
 +  remove: () => {},
 +  addFolder: () => {}
++}
+diff --git a/src/renderer/src/lib/custom-ime-keys.ts b/src/renderer/src/lib/custom-ime-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6a472a2e5973cf4aa4f09d6a2763d4be8c5f153
+--- /dev/null
++++ b/src/renderer/src/lib/custom-ime-keys.ts
+@@ -0,0 +1,132 @@
++/**
++ * [custom] 한글 입력 상태에서도 단축키가 먹게 — 한/영을 한글로 둔 채 누르면 Windows IME가 키를 먼저 가져가
++ * keydown이 `key: 'Process'`(keyCode 229)로 온다. 그러면 단축키(G·R·T·D·1·2·3…)가 아무것도 안 맞는다.
++ *
++ * 글을 쓰는 칸(input·textarea·contenteditable) 밖에서 온 그런 키는, 누른 자판 자리(code)로 원래 글쇠를 찾아
++ * 같은 자리에 keydown을 다시 보낸다. code가 비어 오면 keyup에서 찾아 보낸다. 글 칸 안에서는 건드리지 않는다
++ * (한글 입력은 그대로).
++ */
++
++const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])'
++
++const SYMBOLS: Record<string, string> = {
++  Space: ' ',
++  Backquote: '`',
++  Minus: '-',
++  Equal: '=',
++  BracketLeft: '[',
++  BracketRight: ']',
++  Backslash: '\\',
++  Semicolon: ';',
++  Quote: "'",
++  Comma: ',',
++  Period: '.',
++  Slash: '/'
++}
++const SHIFTED: Record<string, string> = {
++  Backquote: '~',
++  Minus: '_',
++  Equal: '+',
++  BracketLeft: '{',
++  BracketRight: '}',
++  Backslash: '|',
++  Semicolon: ':',
++  Quote: '"',
++  Comma: '<',
++  Period: '>',
++  Slash: '?',
++  Digit1: '!',
++  Digit2: '@',
++  Digit3: '#',
++  Digit4: '$',
++  Digit5: '%',
++  Digit6: '^',
++  Digit7: '&',
++  Digit8: '*',
++  Digit9: '(',
++  Digit0: ')'
++}
++const NAMED = new Set([
++  'Enter',
++  'Escape',
++  'Backspace',
++  'Delete',
++  'Tab',
++  'ArrowLeft',
++  'ArrowRight',
++  'ArrowUp',
++  'ArrowDown',
++  'Home',
++  'End',
++  'PageUp',
++  'PageDown'
++])
++
++/** 자판 자리(code) → 영문 자판의 글쇠(key). 모르는 자리면 null */
++export function keyFromCode(code: string, shift = false): string | null {
++  const letter = /^Key([A-Z])$/.exec(code)
++  if (letter) return shift ? letter[1] : letter[1].toLowerCase()
++  if (shift && SHIFTED[code]) return SHIFTED[code]
++  const digit = /^(?:Digit|Numpad)(\d)$/.exec(code)
++  if (digit) return digit[1]
++  if (SYMBOLS[code]) return SYMBOLS[code]
++  if (NAMED.has(code) || /^F\d{1,2}$/.test(code)) return code
++  if (code === 'NumpadEnter') return 'Enter'
++  return null
++}
++
++const imeKey = (e: KeyboardEvent): boolean => e.key === 'Process' || e.keyCode === 229
++
++function editable(target: EventTarget | null): boolean {
++  return (
++    target instanceof Element &&
++    (target.closest(EDITABLE) !== null || (target as HTMLElement).isContentEditable)
++  )
++}
++
++function redispatch(target: EventTarget, from: KeyboardEvent, key: string, code: string): void {
++  target.dispatchEvent(
++    new KeyboardEvent('keydown', {
++      key,
++      code,
++      ctrlKey: from.ctrlKey,
++      shiftKey: from.shiftKey,
++      altKey: from.altKey,
++      metaKey: from.metaKey,
++      bubbles: true,
++      cancelable: true,
++      composed: true
++    })
++  )
++}
++
++/** 앱에서 한 번 — 다른 단축키 처리기보다 먼저 받도록 가장 먼저 건다 */
++export function bindImeShortcutFix(target: Window = window): () => void {
++  let waitForKeyup: EventTarget | null = null
++  const down = (e: KeyboardEvent): void => {
++    if (!e.isTrusted || !imeKey(e) || editable(e.target)) return
++    // IME가 가져간 키 — 다른 처리기에는 보내지 않고 원래 글쇠로 다시 보낸다
++    e.stopImmediatePropagation()
++    e.preventDefault()
++    const key = keyFromCode(e.code, e.shiftKey)
++    if (key === null) {
++      waitForKeyup = e.target ?? document.body
++      return
++    }
++    redispatch(e.target ?? document.body, e, key, e.code)
++  }
++  const up = (e: KeyboardEvent): void => {
++    if (!e.isTrusted || !waitForKeyup) return
++    const at = waitForKeyup
++    waitForKeyup = null
++    if (editable(e.target)) return
++    const key = keyFromCode(e.code, e.shiftKey) ?? (imeKey(e) ? null : e.key)
++    if (key) redispatch(at, e, key, e.code)
++  }
++  target.addEventListener('keydown', down, true)
++  target.addEventListener('keyup', up, true)
++  return () => {
++    target.removeEventListener('keydown', down, true)
++    target.removeEventListener('keyup', up, true)
++  }
 +}
 diff --git a/src/renderer/src/lib/custom-preset-folders.ts b/src/renderer/src/lib/custom-preset-folders.ts
 new file mode 100644
@@ -19232,6 +19474,22 @@ index 0000000000000000000000000000000000000000..850d2f3ed964e5b1b3ba3bbf6ad1adfb
 +    return link
 +  return { name: translate(lang, 'ui.googleTranslate', []), url: translateUrl(lang) }
 +}
+diff --git a/src/renderer/src/main.tsx b/src/renderer/src/main.tsx
+index c3bcaae0d693570eaf9b57352f9cac393e70590a..3be265c7546c8a6d1cb01e4fdae78f1111a9f63a 100644
+--- a/src/renderer/src/main.tsx
++++ b/src/renderer/src/main.tsx
+@@ -3,8 +3,11 @@ import './assets/main.css'
+ import { StrictMode } from 'react'
+ import { createRoot } from 'react-dom/client'
+ import App from './App'
++import { bindImeShortcutFix } from './lib/custom-ime-keys'
+ 
+ async function bootstrap(): Promise<void> {
++  // [custom] 한글 입력 상태에서도 단축키가 먹게 — 다른 키 처리기보다 먼저 건다
++  bindImeShortcutFix()
+   // Keep the browser runtime out of Electron's eager renderer path.
+   if (!window.nais) await import('./browser/install-browser-api')
+   createRoot(document.getElementById('root')!).render(
 diff --git a/src/renderer/src/stores/custom-autogen-store.ts b/src/renderer/src/stores/custom-autogen-store.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..b48dae7cf4ff66c7c8d2e149313b46978e749445
@@ -21876,7 +22134,7 @@ index 0000000000000000000000000000000000000000..8f0d7bf64f375a1bd16629489bc5653b
 +  return changed > 0 && changed + pending <= limit
 +}
 diff --git a/src/shared/i18n/catalog-en.ts b/src/shared/i18n/catalog-en.ts
-index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25aee98f02ed 100644
+index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..f5958fe79b6758f4917f5c3433affe7caea86297 100644
 --- a/src/shared/i18n/catalog-en.ts
 +++ b/src/shared/i18n/catalog-en.ts
 @@ -104,6 +104,11 @@ export const EN = {
@@ -21891,7 +22149,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
    'ui.finishPositionEditing': 'Done',
    'ui.positionGridCount': 'Number of {0}',
    'ui.decreaseBatchCount': 'Decrease batch count',
-@@ -180,6 +185,362 @@ export const EN = {
+@@ -180,6 +185,363 @@ export const EN = {
    'ui.valueValueImages': '{0}: {1} {1|image|images}',
    'ui.duplicate': 'Duplicate',
    'ui.openFolder': 'Open folder',
@@ -22120,7 +22378,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
 +  'ui.customCensorHint':
 +    'Censor (~ key) — paint white over this image. The original is kept; the painted copy becomes the cover.',
 +  'ui.customCensorFooter':
-+    'Wheel zoom · Ctrl+wheel brush size · Drag paint · Shift erase · Alt+click tap-to-shape · Space+drag move · Ctrl+Z undo · ←/→ browse · ↑/↓ preset · ~ leave censor · T see through · Enter confirm and next · Saved automatically',
++    'Wheel zoom · Ctrl+wheel brush size · Drag paint · Shift erase · Alt+click tap-to-shape · Space+drag move · Ctrl+Z undo (auto paint too) · Alt+Shift+click erase a blob · Delete clear all · ←/→ browse · ↑/↓ preset · ~ leave censor · T see through · Enter confirm and next · Saved automatically',
 +  'ui.customCensorPaint': 'Paint',
 +  'ui.customCensorPaintHint': 'Paint — cover what you draw over in white',
 +  'ui.customCensorErase': 'Erase',
@@ -22187,6 +22445,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
 +  'ui.customAutoCensorChangeModel': 'Change model file',
 +  'ui.customAutoCensorTagsValue': 'Target tags: {0}',
 +  'ui.customAutoCensorChangeTags': 'Change target tags',
++  'ui.customCensorBlobNone': 'No paint to erase here — click on a painted area',
 +  'ui.customScenePreview': 'Preview',
 +  'ui.customScenePreviewHint':
 +    'Preview-only temporary scene — left out of cover set exports and moved to the hold preset by a clearPreviews request',
@@ -22254,7 +22513,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
    'ui.queuedForCastValue': 'Queued for cast "{0}"',
    'ui.queuedWithSidebarSettings': 'Queued with sidebar settings',
    'ui.deletedCast': 'Deleted cast',
-@@ -319,6 +680,7 @@ export const EN = {
+@@ -319,6 +681,7 @@ export const EN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 gauge empty or unknown',
    'ui.anlasPaidReasonResolution': 'resolution over 1024²',
    'ui.anlasPaidReasonSteps': 'over 28 steps',
@@ -22262,7 +22521,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
    'ui.anlasPaidReasonCharacterReference': 'character reference',
    'ui.anlasPaidReasonVibeEncoding': 'new vibe encoding',
    'ui.anlasPaidReasonMultiVibe': '5 or more vibes',
-@@ -423,6 +785,11 @@ export const EN = {
+@@ -423,6 +786,11 @@ export const EN = {
    'ui.referenceTypeOutfit': 'Outfit',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': 'Prefer same outfit',
@@ -22274,7 +22533,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
    'ui.outfitReferenceUnsupported':
      "This model doesn't support Outfit references, so this one is skipped when generating.",
    'ui.encodesOnGenerate2AnlasCachedAfterward': 'Encodes on generate (2 Anlas, cached afterward)',
-@@ -676,6 +1043,8 @@ export const EN = {
+@@ -676,6 +1044,8 @@ export const EN = {
    'ui.directorAnalyze': 'Analyze',
    'ui.directorSelectTool': 'Pick a tool (double-click to run it right away)',
    'ui.directorOpenImageFirst': 'Open an image first',
@@ -22283,7 +22542,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
    'ui.directorInstantRun': 'Run director tools instantly',
    'ui.directorInstantRunHint':
      'A single click runs the tool (off: pick a tool, then press the button)',
-@@ -994,5 +1363,6 @@ export const EN = {
+@@ -994,5 +1364,6 @@ export const EN = {
    'ui.onboardingPromptSingleHint': 'All tags in one place.',
    'ui.onboardingPromptSplit': 'Three boxes',
    'ui.onboardingPromptSplitHint': 'Keep your usual tags fixed and edit only what changes.',
@@ -22292,7 +22551,7 @@ index d3170a752e386ce3fd15f6de6d70eefe3ccc1529..64d987f08592481257cf8f9d641b25ae
 +  'ui.shortcutAlreadyInUse': 'Shortcut already assigned to "{0}"'
  } as const satisfies MessageCatalog
 diff --git a/src/shared/i18n/catalog-ko.ts b/src/shared/i18n/catalog-ko.ts
-index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1b1bc033f 100644
+index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..28d2b2784c6203e433b0b68bbb9476646bc062a2 100644
 --- a/src/shared/i18n/catalog-ko.ts
 +++ b/src/shared/i18n/catalog-ko.ts
 @@ -102,6 +102,11 @@ export const KO = {
@@ -22307,7 +22566,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
    'ui.finishPositionEditing': '위치 편집 완료',
    'ui.positionGridCount': '{0} 개수',
    'ui.decreaseBatchCount': '배치 수 감소',
-@@ -178,6 +183,351 @@ export const KO = {
+@@ -178,6 +183,352 @@ export const KO = {
    'ui.valueValueImages': '{0} {1}장',
    'ui.duplicate': '복제',
    'ui.openFolder': '폴더 열기',
@@ -22528,7 +22787,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
 +  'ui.customCensorHint':
 +    '검열 (~ 키) — 이 그림에 흰칠을 합니다. 원본은 그대로 두고 칠한 그림이 대표 이미지가 됩니다.',
 +  'ui.customCensorFooter':
-+    '휠 확대·축소 · Ctrl+휠 붓 크기 · 긋기 흰칠 · Shift 지우기 · Alt+누르기 콕 찍기 · Space+끌기 이동 · Ctrl+Z 되돌리기 · ←/→ 넘기기 · ↑/↓ 프리셋 · ~ 검열 끄기 · T 비춰 보기 · Enter 확인하고 다음 · 자동 저장',
++    '휠 확대·축소 · Ctrl+휠 붓 크기 · 긋기 흰칠 · Shift 지우기 · Alt+누르기 콕 찍기 · Space+끌기 이동 · Ctrl+Z 되돌리기(자동칠도 한 번에) · Alt+Shift+누르기 덩어리 지우기 · Delete 모두 지우기 · ←/→ 넘기기 · ↑/↓ 프리셋 · ~ 검열 끄기 · T 비춰 보기 · Enter 확인하고 다음 · 자동 저장',
 +  'ui.customCensorPaint': '칠하기',
 +  'ui.customCensorPaintHint': '칠하기 — 그은 자리를 흰색으로 칠합니다',
 +  'ui.customCensorErase': '지우기',
@@ -22593,6 +22852,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
 +  'ui.customAutoCensorChangeModel': '모델 파일 바꾸기',
 +  'ui.customAutoCensorTagsValue': '대상 태그: {0}',
 +  'ui.customAutoCensorChangeTags': '대상 태그 바꾸기',
++  'ui.customCensorBlobNone': '지울 칠이 없습니다 — 칠한 자리를 눌러 주세요',
 +  'ui.customScenePreview': '미리보기',
 +  'ui.customScenePreviewHint':
 +    '미리보기 전용 임시 씬 — 대표 세트 받기에서 빠지고 clearPreviews 요청으로 삭제대기에 치웁니다',
@@ -22659,7 +22919,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
    'ui.queuedForCastValue': '"{0}" 출연 예약',
    'ui.queuedWithSidebarSettings': '사이드바 설정 예약',
    'ui.deletedCast': '삭제된 출연',
-@@ -313,6 +663,7 @@ export const KO = {
+@@ -313,6 +664,7 @@ export const KO = {
    'ui.anlasPaidReasonOpusUsage': 'V5 게이지 소진 또는 확인 실패',
    'ui.anlasPaidReasonResolution': '해상도 1024² 초과',
    'ui.anlasPaidReasonSteps': '스텝 28 초과',
@@ -22667,7 +22927,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
    'ui.anlasPaidReasonCharacterReference': '캐릭터 레퍼런스',
    'ui.anlasPaidReasonVibeEncoding': '새 바이브 인코딩',
    'ui.anlasPaidReasonMultiVibe': '바이브 5개 이상',
-@@ -415,6 +766,11 @@ export const KO = {
+@@ -415,6 +767,11 @@ export const KO = {
    'ui.referenceTypeOutfit': '의상',
    'ui.referenceTypeDelta': '델타',
    'ui.preferSameOutfit': '같은 의상 우선',
@@ -22679,7 +22939,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
    'ui.outfitReferenceUnsupported': '이 모델은 의상 레퍼런스를 지원하지 않아 생성 시 빠집니다.',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '생성 시 인코딩 (2 Anlas, 이후 캐시)',
    'ui.metadataVibeValue': '메타데이터 바이브 {0}',
-@@ -664,6 +1020,7 @@ export const KO = {
+@@ -664,6 +1021,7 @@ export const KO = {
    'ui.directorAnalyze': '분석하기',
    'ui.directorSelectTool': '툴을 골라 주세요 (더블클릭하면 바로 실행)',
    'ui.directorOpenImageFirst': '먼저 이미지를 열어 주세요',
@@ -22687,7 +22947,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
    'ui.directorInstantRun': '디렉터 툴 즉시 실행',
    'ui.directorInstantRunHint': '툴을 한 번 클릭하면 바로 실행 (끄면 고른 뒤 버튼으로 실행)',
    'ui.back': '뒤로',
-@@ -973,7 +1330,8 @@ export const KO = {
+@@ -973,7 +1331,8 @@ export const KO = {
    'ui.onboardingPromptSingleHint': '모든 태그를 한곳에 씁니다.',
    'ui.onboardingPromptSplit': '세 칸',
    'ui.onboardingPromptSplitHint': '자주 쓰는 태그는 고정해 두고 바꿀 부분만 고칩니다.',
@@ -22698,7 +22958,7 @@ index 575b52a72a8eb7df2e568a3f5d9d7560d836826c..18214d879908a0f492bd18c2887b32a1
  
  export type MessageId = keyof typeof KO
 diff --git a/src/shared/i18n/catalog-zh-CN.ts b/src/shared/i18n/catalog-zh-CN.ts
-index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca64288612c23de06 100644
+index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..7ae24bc950e3ab4cbb739cc000d0b94e05a51acb 100644
 --- a/src/shared/i18n/catalog-zh-CN.ts
 +++ b/src/shared/i18n/catalog-zh-CN.ts
 @@ -101,6 +101,11 @@ export const ZH_CN = {
@@ -22713,7 +22973,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
    'ui.finishPositionEditing': '完成位置编辑',
    'ui.positionGridCount': '{0}数',
    'ui.decreaseBatchCount': '减少批次数量',
-@@ -176,6 +181,338 @@ export const ZH_CN = {
+@@ -176,6 +181,339 @@ export const ZH_CN = {
    'ui.valueValueImages': '{0}：{1} 张',
    'ui.duplicate': '复制',
    'ui.openFolder': '打开文件夹',
@@ -22924,7 +23184,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
 +  'ui.customCensor': '遮挡',
 +  'ui.customCensorHint': '遮挡（~ 键）— 在这张图上涂白。原图保留，涂好的图会成为封面。',
 +  'ui.customCensorFooter':
-+    '滚轮缩放 · Ctrl+滚轮画笔大小 · 拖动涂白 · Shift 擦除 · Alt+点击取形 · Space+拖动移动 · Ctrl+Z 撤销 · ←/→ 切换 · ↑/↓ 预设 · ~ 退出遮挡 · T 透视查看 · Enter 确认并下一张 · 自动保存',
++    '滚轮缩放 · Ctrl+滚轮画笔大小 · 拖动涂白 · Shift 擦除 · Alt+点击取形 · Space+拖动移动 · Ctrl+Z 撤销（自动涂抹也可）· Alt+Shift+点击 擦除一块 · Delete 全部清除 · ←/→ 切换 · ↑/↓ 预设 · ~ 退出遮挡 · T 透视查看 · Enter 确认并下一张 · 自动保存',
 +  'ui.customCensorPaint': '涂抹',
 +  'ui.customCensorPaintHint': '涂抹 — 把划过的地方涂成白色',
 +  'ui.customCensorErase': '擦除',
@@ -22988,6 +23248,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
 +  'ui.customAutoCensorChangeModel': '更换模型文件',
 +  'ui.customAutoCensorTagsValue': '目标标签：{0}',
 +  'ui.customAutoCensorChangeTags': '更改目标标签',
++  'ui.customCensorBlobNone': '这里没有可擦除的涂抹 — 请点击涂抹处',
 +  'ui.customScenePreview': '预览',
 +  'ui.customScenePreviewHint':
 +    '仅用于预览的临时场景 — 导出代表图时跳过，可用 clearPreviews 请求移到待删除',
@@ -23052,7 +23313,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
    'ui.queuedForCastValue': '已按角色组合「{0}」预约',
    'ui.queuedWithSidebarSettings': '已按左侧当前配置预约',
    'ui.deletedCast': '已删除的角色组合',
-@@ -310,6 +647,7 @@ export const ZH_CN = {
+@@ -310,6 +648,7 @@ export const ZH_CN = {
    'ui.anlasPaidReasonOpusUsage': 'V5 额度耗尽或无法确认',
    'ui.anlasPaidReasonResolution': '分辨率超过 1024²',
    'ui.anlasPaidReasonSteps': '步数超过 28',
@@ -23060,7 +23321,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
    'ui.anlasPaidReasonCharacterReference': '角色参考',
    'ui.anlasPaidReasonVibeEncoding': '新的氛围编码',
    'ui.anlasPaidReasonMultiVibe': '5 组以上氛围',
-@@ -412,6 +750,11 @@ export const ZH_CN = {
+@@ -412,6 +751,11 @@ export const ZH_CN = {
    'ui.referenceTypeOutfit': '服装',
    'ui.referenceTypeDelta': 'Delta',
    'ui.preferSameOutfit': '优先相同服装',
@@ -23072,7 +23333,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
    'ui.outfitReferenceUnsupported': '此模型不支持服装参考，生成时将跳过此参考。',
    'ui.encodesOnGenerate2AnlasCachedAfterward': '生成时编码（2 Anlas，之后缓存）',
    'ui.metadataVibeValue': '元数据氛围传递 {0}',
-@@ -656,6 +999,7 @@ export const ZH_CN = {
+@@ -656,6 +1000,7 @@ export const ZH_CN = {
    'ui.directorAnalyze': '分析',
    'ui.directorSelectTool': '请选择工具（双击可直接执行）',
    'ui.directorOpenImageFirst': '请先打开图片',
@@ -23080,7 +23341,7 @@ index 57078492bd2c9b83f1808a636fb5aad5c1d9a947..3e86f0446df6c34e835ac7eca6428861
    'ui.directorInstantRun': '导演工具即时执行',
    'ui.directorInstantRunHint': '单击工具即直接执行（关闭时选择后点击按钮执行）',
    'ui.back': '后退',
-@@ -958,5 +1302,6 @@ export const ZH_CN = {
+@@ -958,5 +1303,6 @@ export const ZH_CN = {
    'ui.onboardingPromptSingleHint': '所有标签写在一处。',
    'ui.onboardingPromptSplit': '三个框',
    'ui.onboardingPromptSplitHint': '常用标签固定下来，只改需要变化的部分。',
@@ -24810,6 +25071,54 @@ index 0000000000000000000000000000000000000000..5160d41018596db1d34f97e5bdc4a539
 +    expect(at(0, 0)[3]).toBe(0) // 안 칠한 자리는 투명
 +    expect(censorSourceOf(copy)).toBe(file)
 +    expect(censorSourceOf(file)).toBeNull()
++  })
++})
+diff --git a/tests/custom-censor-erase-blob.test.ts b/tests/custom-censor-erase-blob.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1210f7ce1c190bfba51476d22cf58c32e5d915d8
+--- /dev/null
++++ b/tests/custom-censor-erase-blob.test.ts
+@@ -0,0 +1,42 @@
++import { describe, expect, it } from 'vitest'
++import { eraseBlob } from '../src/renderer/src/lib/custom-censor'
++
++// [custom] 덩어리 지우기: 누른 칠 덩어리 하나만 통째로 지운다
++const W = 10
++const H = 6
++function layer(painted: [number, number][]): Uint8ClampedArray {
++  const rgba = new Uint8ClampedArray(W * H * 4)
++  for (const [x, y] of painted) rgba.set([255, 255, 255, 255], (y * W + x) * 4)
++  return rgba
++}
++const alpha = (rgba: Uint8ClampedArray, x: number, y: number): number => rgba[(y * W + x) * 4 + 3]
++
++describe('custom: erase one painted blob', () => {
++  it('clears only the connected blob under the point', () => {
++    // 왼쪽 2x2 덩어리, 오른쪽 1칸 덩어리 (떨어져 있음)
++    const rgba = layer([
++      [0, 0],
++      [1, 0],
++      [0, 1],
++      [1, 1],
++      [8, 4]
++    ])
++    expect(eraseBlob(rgba, W, H, 1, 1)).toBe(4)
++    expect(alpha(rgba, 0, 0)).toBe(0)
++    expect(alpha(rgba, 8, 4)).toBe(255) // 다른 덩어리는 그대로
++  })
++
++  it('finds the nearest paint within reach, and nothing beyond it', () => {
++    const rgba = layer([[8, 4]])
++    expect(eraseBlob(rgba, W, H, 0, 0, 3)).toBe(0)
++    expect(alpha(rgba, 8, 4)).toBe(255)
++    expect(eraseBlob(rgba, W, H, 6, 4, 3)).toBe(1)
++    expect(alpha(rgba, 8, 4)).toBe(0)
++  })
++
++  it('treats half-painted pixels as part of the blob', () => {
++    const rgba = layer([[2, 2]])
++    rgba[(2 * W + 3) * 4 + 3] = 40 // 가장자리 반투명
++    expect(eraseBlob(rgba, W, H, 2, 2)).toBe(2)
 +  })
 +})
 diff --git a/tests/custom-censor-sam.integration.ts b/tests/custom-censor-sam.integration.ts
@@ -26658,6 +26967,77 @@ index 0000000000000000000000000000000000000000..c94c12598df1fd17a9004633ebbfe3c1
 +    deleteScene(scene)
 +    const { items } = listImages(10, 0)
 +    expect(items.every((i) => i.sceneName == null && i.presetName == null)).toBe(true)
++  })
++})
+diff --git a/tests/custom-ime-keys.test.ts b/tests/custom-ime-keys.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d628424328f23b3c199f8a00c147ac46e322a97e
+--- /dev/null
++++ b/tests/custom-ime-keys.test.ts
+@@ -0,0 +1,65 @@
++// @vitest-environment happy-dom
++import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++import { bindImeShortcutFix, keyFromCode } from '../src/renderer/src/lib/custom-ime-keys'
++
++// [custom] 한글 입력 상태(IME가 키를 가져가 key: 'Process')에서도 단축키가 먹게
++let seen: { key: string; code: string; shift: boolean }[] = []
++const record = (e: KeyboardEvent): void => {
++  seen.push({ key: e.key, code: e.code, shift: e.shiftKey })
++}
++let unbind: () => void = () => {}
++
++/** 진짜 키처럼 보이게 isTrusted를 켠 이벤트 */
++function real(type: string, init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent {
++  const e = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })
++  Object.defineProperty(e, 'isTrusted', { value: true })
++  if (init.keyCode !== undefined) Object.defineProperty(e, 'keyCode', { value: init.keyCode })
++  return e
++}
++
++beforeEach(() => {
++  seen = []
++  unbind = bindImeShortcutFix()
++  window.addEventListener('keydown', record)
++})
++afterEach(() => {
++  unbind()
++  window.removeEventListener('keydown', record)
++  document.body.innerHTML = ''
++})
++
++describe('custom: IME shortcut fix', () => {
++  it('maps key codes to the English key', () => {
++    expect(keyFromCode('KeyG')).toBe('g')
++    expect(keyFromCode('KeyG', true)).toBe('G')
++    expect(keyFromCode('Digit2')).toBe('2')
++    expect(keyFromCode('Backquote')).toBe('`')
++    expect(keyFromCode('Backquote', true)).toBe('~')
++    expect(keyFromCode('BracketLeft')).toBe('[')
++    expect(keyFromCode('Enter')).toBe('Enter')
++    expect(keyFromCode('NumpadEnter')).toBe('Enter')
++    expect(keyFromCode('')).toBeNull()
++  })
++
++  it('sends the real key again when the IME took it outside a text box', () => {
++    document.body.dispatchEvent(real('keydown', { key: 'Process', code: 'KeyG', keyCode: 229 }))
++    expect(seen).toEqual([{ key: 'g', code: 'KeyG', shift: false }])
++  })
++
++  it('waits for keyup when the code is missing', () => {
++    document.body.dispatchEvent(real('keydown', { key: 'Process', code: '', keyCode: 229 }))
++    expect(seen).toEqual([])
++    document.body.dispatchEvent(real('keyup', { key: 'ㅅ', code: 'KeyT' }))
++    expect(seen).toEqual([{ key: 't', code: 'KeyT', shift: false }])
++  })
++
++  it('leaves typing in text boxes and normal keys alone', () => {
++    const input = document.createElement('input')
++    document.body.append(input)
++    input.dispatchEvent(real('keydown', { key: 'Process', code: 'KeyG', keyCode: 229 }))
++    expect(seen).toEqual([{ key: 'Process', code: 'KeyG', shift: false }]) // 그대로 (한글 입력)
++    seen = []
++    document.body.dispatchEvent(real('keydown', { key: 'r', code: 'KeyR' }))
++    expect(seen).toEqual([{ key: 'r', code: 'KeyR', shift: false }]) // 한 번만
 +  })
 +})
 diff --git a/tests/custom-mcp-generate-groups.test.ts b/tests/custom-mcp-generate-groups.test.ts
